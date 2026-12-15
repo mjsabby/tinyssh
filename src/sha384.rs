@@ -1,5 +1,6 @@
-//! SHA-512 (FIPS 180-4), for Ed25519. It only hashes short inputs (a key
-//! exchange hash or an authentication request), so it is plain scalar code.
+//! SHA-384 (FIPS 180-4): SHA-512 with other initial values, truncated to 48
+//! bytes, for the key exchange and ECDSA. It only hashes short inputs (key
+//! exchange data and signed messages), so it is plain scalar code.
 
 /// Round constants.
 const K: [u64; 80] = [
@@ -85,21 +86,20 @@ const K: [u64; 80] = [
     0x6c44_198c_4a47_5817,
 ];
 
-/// Initial hash value.
+/// Initial hash value (FIPS 180-4, section 5.3.4).
 const H0: [u64; 8] = [
-    0x6a09_e667_f3bc_c908,
-    0xbb67_ae85_84ca_a73b,
-    0x3c6e_f372_fe94_f82b,
-    0xa54f_f53a_5f1d_36f1,
-    0x510e_527f_ade6_82d1,
-    0x9b05_688c_2b3e_6c1f,
-    0x1f83_d9ab_fb41_bd6b,
-    0x5be0_cd19_137e_2179,
+    0xcbbb_9d5d_c105_9ed8,
+    0x629a_292a_367c_d507,
+    0x9159_015a_3070_dd17,
+    0x152f_ecd8_f70e_5939,
+    0x6733_2667_ffc0_0b31,
+    0x8eb4_4a87_6858_1511,
+    0xdb0c_2e0d_64f9_8fa7,
+    0x47b5_481d_befa_4fa4,
 ];
 
-/// An incremental SHA-512 computation.
-#[derive(Clone)]
-pub(crate) struct Sha512 {
+/// An incremental SHA-384 computation.
+pub(crate) struct Sha384 {
     state: [u64; 8],
     /// Input not yet compressed; always fewer than 128 bytes.
     block: [u8; 128],
@@ -108,7 +108,7 @@ pub(crate) struct Sha512 {
     len: u64,
 }
 
-impl Sha512 {
+impl Sha384 {
     pub(crate) const fn new() -> Self {
         Self {
             state: H0,
@@ -150,7 +150,7 @@ impl Sha512 {
         self.filled = rest.len();
     }
 
-    pub(crate) fn finalize(mut self) -> [u8; 64] {
+    pub(crate) fn finalize(mut self) -> [u8; 48] {
         // Padding: 0x80, zeros, and the 128-bit bit length in the last 16
         // bytes, spilling into a second block if fewer than 17 bytes are left.
         let mut tail = [0u8; 256];
@@ -176,7 +176,8 @@ impl Sha512 {
             compress(&mut self.state, block);
         }
         crate::rng::wipe(&mut tail);
-        let mut digest = [0u8; 64];
+        // The first six words of the state.
+        let mut digest = [0u8; 48];
         // https://github.com/rust-lang/rust/issues/165050 (as_chunks)
         #[allow(clippy::chunks_exact_to_as_chunks)]
         for (out, word) in digest.chunks_exact_mut(8).zip(self.state) {
@@ -186,17 +187,17 @@ impl Sha512 {
     }
 }
 
-impl Drop for Sha512 {
+impl Drop for Sha384 {
     fn drop(&mut self) {
-        // Ed25519 hashes secrets: the seed and the signing nonce's input.
+        // Key derivation hashes the shared secret.
         crate::rng::wipe(&mut self.state);
         crate::rng::wipe(&mut self.block);
     }
 }
 
-/// SHA-512 of the concatenation of `parts`.
-pub(crate) fn sha512(parts: &[&[u8]]) -> [u8; 64] {
-    let mut hash = Sha512::new();
+/// SHA-384 of the concatenation of `parts`.
+pub(crate) fn sha384(parts: &[&[u8]]) -> [u8; 48] {
+    let mut hash = Sha384::new();
     for part in parts {
         hash.update(part);
     }
@@ -255,10 +256,10 @@ fn compress(state: &mut [u64; 8], block: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::sha512;
+    use super::sha384;
     use sha2::Digest;
 
-    fn hex(digest: [u8; 64]) -> String {
+    fn hex(digest: [u8; 48]) -> String {
         digest.iter().map(|b| format!("{b:02x}")).collect()
     }
 
@@ -269,34 +270,34 @@ mod tests {
         let cases: [(&[u8], &str); 4] = [
             (
                 b"",
-                "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce\
-                 47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+                "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da\
+                 274edebfe76f65fbd51ad2f14898b95b",
             ),
             (
                 b"abc",
-                "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
-                 2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+                "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed\
+                 8086072ba1e7cc2358baeca134c825a7",
             ),
             (
                 b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
-                "204a8fc6dda82f0a0ced7beb8e08a41657c16ef468b228a8279be331a703c335\
-                 96fd15c13b1b07f9aa1d3bea57789ca031ad85c7a71dd70354ec631238ca3445",
+                "3391fdddfc8dc7393707a65b1b4709397cf8b1d162af05abfe8f450de5f36bc6\
+                 b0455a8520bc4e6f5fe95b1fe3c8452b",
             ),
             (
                 b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
-                "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018\
-                 501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909",
+                "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712\
+                 fcc7c71a557e2db966c3e9fa91746039",
             ),
         ];
         for (message, digest) in cases {
-            assert_eq!(hex(sha512(&[message])), digest);
+            assert_eq!(hex(sha384(&[message])), digest);
         }
         let a = vec![b'a'; 1_000_000];
         let parts: Vec<&[u8]> = a.chunks(997).collect();
         assert_eq!(
-            hex(sha512(&parts)),
-            "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973eb\
-             de0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b"
+            hex(sha384(&parts)),
+            "9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b\
+             07b8b3dc38ecc4ebae97ddd87f3d8985"
         );
     }
 
@@ -308,10 +309,10 @@ mod tests {
             .collect();
         for len in 0..=data.len() {
             let message = &data[..len];
-            let expected: [u8; 64] = sha2::Sha512::digest(message).into();
+            let expected: [u8; 48] = sha2::Sha384::digest(message).into();
             for split in 0..=len {
                 let (a, b) = message.split_at(split);
-                assert_eq!(sha512(&[a, b]), expected, "length {len}, split at {split}");
+                assert_eq!(sha384(&[a, b]), expected, "length {len}, split at {split}");
             }
         }
     }

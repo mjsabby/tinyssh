@@ -8,8 +8,8 @@
 use crate::Error;
 use crate::cipher::Aead;
 use crate::kex::{self, Ephemeral, Role};
-use crate::keys::{HostKey, PublicKey};
-use crate::sha256::Sha256;
+use crate::keys::{HostKey, POINT_LEN, PublicKey};
+use crate::sha384::Sha384;
 use crate::transport::{Keys, RxBuf, TxBuf};
 use crate::wire::{Buf, Hash, Msg, Put, Res, msg};
 
@@ -39,8 +39,21 @@ pub(crate) fn pattern(offset: u64, len: usize) -> &'static [u8] {
 #[derive(Clone, Copy)]
 pub(crate) struct KexStyle {
     pub(crate) kex: &'static [u8],
+    /// The host key algorithms offered.
+    pub(crate) host_key: &'static [u8],
     /// Set `first_kex_packet_follows` and send a (wrong) guessed packet.
     pub(crate) guess: bool,
+}
+
+impl KexStyle {
+    /// Offers `kex` (and the usual host key algorithm), without a guess.
+    pub(crate) const fn kex(kex: &'static [u8]) -> Self {
+        Self {
+            kex,
+            host_key: kex::HOST_KEY_ALG,
+            guess: false,
+        }
+    }
 }
 
 pub(crate) struct Client<'a> {
@@ -58,12 +71,12 @@ pub(crate) struct Client<'a> {
     kexinit_len: usize,
     /// Our KEXINIT is out and our NEWKEYS is not: only KEX messages allowed.
     kex_sent: bool,
-    hash: Option<Sha256>,
-    ephemeral: Option<(Ephemeral, [u8; 32])>,
+    hash: Option<Sha384>,
+    ephemeral: Option<(Ephemeral, [u8; POINT_LEN])>,
     next_rx: Option<Aead>,
     initial: bool,
     strict: bool,
-    pub(crate) session_id: Option<[u8; 32]>,
+    pub(crate) session_id: Option<[u8; kex::HASH_LEN]>,
     pub(crate) host_key: Option<PublicKey>,
     pub(crate) exchanges: u32,
     server_in_kex: bool,
@@ -187,7 +200,7 @@ impl<'a> Client<'a> {
                 w.put_u8(msg::KEXINIT)?;
                 w.put_raw(&cookie)?;
                 w.put_string(style.kex)?;
-                w.put_string(kex::HOST_KEY_ALG)?;
+                w.put_string(style.host_key)?;
                 w.put_string(kex::CIPHER)?;
                 w.put_string(kex::CIPHER)?;
                 for list in [&b""[..], b"", b"none", b"none", b"", b""] {
@@ -374,7 +387,7 @@ impl<'a> Client<'a> {
         if self.initial {
             self.strict = peer.strict;
         }
-        let mut hash = Sha256::new();
+        let mut hash = Sha384::new();
         let res: Res = (|| {
             let mut w = Hash(&mut hash);
             w.put_string(VERSION)?;
@@ -385,7 +398,7 @@ impl<'a> Client<'a> {
         res.map_err(|_| Error::Protocol("hash"))?;
         self.hash = Some(hash);
         let (ephemeral, q_c) = Ephemeral::generate()?;
-        self.tx.packet(&mut self.tx_keys, 64, |w| {
+        self.tx.packet(&mut self.tx_keys, 128, |w| {
             w.put_u8(msg::KEX_ECDH_INIT)?;
             w.put_string(&q_c)
         })?;
@@ -395,7 +408,7 @@ impl<'a> Client<'a> {
 
     fn on_reply(&mut self, mut m: Msg<'_>) -> Result<(), Error> {
         let host_blob = m.string()?;
-        let q_s = m.fixed_string::<32>()?;
+        let q_s = m.fixed_string::<POINT_LEN>()?;
         let signature = m.string()?;
         m.end()?;
         let host = PublicKey::from_blob(host_blob).ok_or(Error::Protocol("bad host key"))?;
@@ -460,10 +473,10 @@ impl<'a> Client<'a> {
             .and_then(|()| w.put_raw(request))
             .map_err(|_| Error::Protocol("sign"))?;
         let n = w.len();
-        let sig_blob = self.key.sign(&data[..n]);
+        let sig_blob = self.key.sign(&data[..n])?;
         self.packet(|w| {
             w.put_raw(request)?;
-            w.put_string(&sig_blob)
+            w.put_string(sig_blob.as_bytes())
         })
     }
 

@@ -9,31 +9,6 @@ use crate::wire::{Put, msg, reason};
 use crate::{Arena, AuthorizedKeys, Config, Connection, Error, Event, HostKey, WinSize};
 use client::{Client, KexStyle, pattern};
 
-/// A small deterministic generator (xorshift64*) for test inputs.
-pub(crate) struct Rng(u64);
-
-impl Rng {
-    pub(crate) fn new(seed: u64) -> Self {
-        Self(seed | 1)
-    }
-
-    pub(crate) fn u64(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    pub(crate) fn bytes<const N: usize>(&mut self) -> [u8; N] {
-        let mut out = [0; N];
-        for chunk in out.chunks_mut(8) {
-            let len = chunk.len();
-            chunk.copy_from_slice(&self.u64().to_le_bytes()[..len]);
-        }
-        out
-    }
-}
-
 /// The fake session process: echoes stdin to stdout, like `cat`.
 #[derive(Default)]
 struct App {
@@ -114,7 +89,7 @@ struct Harness {
 }
 
 fn client_key() -> HostKey {
-    HostKey::from_seed(&[9; 32])
+    HostKey::from_bytes(&[9; 48]).unwrap()
 }
 
 fn new_client(key: HostKey, style: Option<KexStyle>) -> Client<'static> {
@@ -128,7 +103,7 @@ fn new_client(key: HostKey, style: Option<KexStyle>) -> Client<'static> {
 fn setup_with(key: HostKey, adjust: impl FnOnce(&mut Config), style: Option<KexStyle>) -> Harness {
     let authorized = client_key().public_key();
     let mut config = Config::new(
-        HostKey::from_seed(&[7; 32]),
+        HostKey::from_bytes(&[7; 48]).unwrap(),
         AuthorizedKeys::from(vec![authorized]),
     );
     adjust(&mut config);
@@ -332,7 +307,7 @@ async fn tcp_login_with(
 ) -> (tokio::net::TcpStream, Client<'static>) {
     let authorized = client_key().public_key();
     let mut config = Config::new(
-        HostKey::from_seed(&[7; 32]),
+        HostKey::from_bytes(&[7; 48]).unwrap(),
         AuthorizedKeys::from(vec![authorized]),
     );
     config.shell = Some("/bin/sh".into());
@@ -827,7 +802,7 @@ fn query_then_signed_authentication() {
 #[test]
 fn unauthorized_key_is_refused_and_disconnected() {
     let mut h = setup_with(
-        HostKey::from_seed(&[1; 32]),
+        HostKey::from_bytes(&[1; 48]).unwrap(),
         |c| c.max_auth_attempts = 3,
         None,
     );
@@ -958,21 +933,16 @@ fn strict_kex_requires_kexinit_first() {
 #[test]
 fn ignore_before_kexinit_is_fine_without_strict_kex() {
     let mut h = setup(|_| {});
-    ignore_before_kexinit(
-        &mut h,
-        Some(KexStyle {
-            kex: b"curve25519-sha256",
-            guess: false,
-        }),
-    );
+    ignore_before_kexinit(&mut h, Some(KexStyle::kex(b"ecdh-sha2-nistp384")));
     h.login();
 }
 
 #[test]
 fn wrong_kex_guess_is_ignored() {
+    // Like OpenSSH: Curve25519 first, P-384 further down the list.
     let style = KexStyle {
-        kex: b"ecdh-sha2-nistp256,curve25519-sha256",
         guess: true,
+        ..KexStyle::kex(b"curve25519-sha256,ecdh-sha2-nistp256,ecdh-sha2-nistp384")
     };
     let mut h = setup_with(client_key(), |_| {}, Some(style));
     h.login();
@@ -981,20 +951,79 @@ fn wrong_kex_guess_is_ignored() {
     assert_eq!(h.client.mismatches, 0);
 }
 
+/// Only P-384 is accepted: clients offering other key exchanges (P-256 and
+/// Curve25519 included) or other host key types are disconnected.
 #[test]
 fn no_common_algorithm_disconnects() {
-    let style = KexStyle {
-        kex: b"diffie-hellman-group14-sha256",
-        guess: false,
+    let kex = |kex| (KexStyle::kex(kex), "need ecdh-sha2-nistp384");
+    let host_key = |host_key| {
+        let style = KexStyle {
+            host_key,
+            ..KexStyle::kex(crate::kex::KEX)
+        };
+        (style, "need ecdsa-sha2-nistp384")
     };
-    let mut h = setup_with(client_key(), |_| {}, Some(style));
-    let err = h.pump().unwrap_err();
-    assert!(
-        matches!(err, Error::Protocol(text) if text.contains("curve25519-sha256")),
-        "{err}"
-    );
-    let _ = h.pump();
-    assert_eq!(h.client.disconnect, Some(reason::KEY_EXCHANGE_FAILED));
+    for (style, need) in [
+        kex(b"diffie-hellman-group14-sha256"),
+        kex(b"ecdh-sha2-nistp256,ecdh-sha2-nistp521"),
+        kex(b"curve25519-sha256,curve25519-sha256@libssh.org"),
+        host_key(b"ssh-ed25519,ecdsa-sha2-nistp256"),
+        host_key(b"rsa-sha2-512"),
+    ] {
+        let mut h = setup_with(client_key(), |_| {}, Some(style));
+        let err = h.pump().unwrap_err();
+        assert!(
+            matches!(err, Error::Protocol(text) if text.contains(need)),
+            "{err}"
+        );
+        let _ = h.pump();
+        assert_eq!(h.client.disconnect, Some(reason::KEY_EXCHANGE_FAILED));
+    }
+}
+
+/// User keys of any other type, P-256 and Ed25519 included, are refused
+/// without being offered to the authorizer.
+#[test]
+fn other_user_key_types_are_refused() {
+    let anyone = |_: &str, _: &crate::PublicKey| true;
+    let mut h = setup_with(client_key(), |c| c.authorizer = Box::new(anyone), None);
+    h.pump().unwrap();
+    h.client.service_request().unwrap();
+    h.pump().unwrap();
+    // Key blobs of other types, made from the client's own P-384 point.
+    let strings = |parts: &[&[u8]]| -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in parts {
+            out.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            out.extend_from_slice(part);
+        }
+        out
+    };
+    let point = *client_key().public_key().as_bytes();
+    let keys: [(&[u8], Vec<u8>); 2] = [
+        (
+            b"ecdsa-sha2-nistp256",
+            strings(&[b"ecdsa-sha2-nistp256", b"nistp256", &point]),
+        ),
+        (b"ssh-ed25519", strings(&[b"ssh-ed25519", &point[1..33]])),
+    ];
+    for (alg, blob) in keys {
+        h.client
+            .packet(|w| {
+                w.put_u8(msg::USERAUTH_REQUEST)?;
+                w.put_string(b"tester")?;
+                w.put_string(b"ssh-connection")?;
+                w.put_string(b"publickey")?;
+                w.put_bool(false)?;
+                w.put_string(alg)?;
+                w.put_string(&blob)
+            })
+            .unwrap();
+        h.pump().unwrap();
+    }
+    assert_eq!(h.client.pk_ok, 0);
+    assert_eq!(h.client.auth_failures, 2);
+    assert!(!h.server.is_authenticated());
 }
 
 #[test]
@@ -1040,6 +1069,20 @@ fn wire_codec_follows_rfc4251_and_rejects_truncation() {
             let n = w.len();
             assert_eq!(&out[..n], encoded);
         }
+        // Decoding gives the value back, left-padded to a fixed width.
+        let mut padded = [0u8; 10];
+        padded[10 - value.len()..].copy_from_slice(value);
+        assert_eq!(Msg::new(encoded).mpint::<10>().unwrap(), padded);
+    }
+    let refused: [&[u8]; 5] = [
+        &[0, 0, 0, 2, 0xed, 0xcc],                   // -1234 (RFC 4251)
+        &[0, 0, 0, 5, 0xff, 0x21, 0x52, 0x41, 0x11], // -0xdeadbeef (RFC 4251)
+        &[0, 0, 0, 1, 0],                            // zero is the empty string
+        &[0, 0, 0, 2, 0, 0x7f],                      // unnecessary zero byte
+        &[0, 0, 0, 3, 1, 2, 3],                      // wider than 2 bytes
+    ];
+    for encoded in refused {
+        assert!(Msg::new(encoded).mpint::<2>().is_err(), "{encoded:02x?}");
     }
     let mut m = Msg::new(&[0, 0, 0, 2, b'h', b'i', 7]);
     assert_eq!(m.string().unwrap(), b"hi");

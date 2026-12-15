@@ -25,7 +25,8 @@ impl Drop for Fixture {
     }
 }
 
-/// Starts a server that accepts `id` (and not `other`).
+/// Starts a server that accepts `id` (and not `other`, nor the P-256 and
+/// Ed25519 keys `p256` and `ed25519`).
 async fn start(adjust: impl FnOnce(&mut Config)) -> Option<Fixture> {
     if !common::have_openssh() {
         eprintln!("skipping: OpenSSH client tools not installed");
@@ -40,6 +41,8 @@ async fn start(adjust: impl FnOnce(&mut Config)) -> Option<Fixture> {
     std::fs::create_dir_all(&dir).unwrap();
     let id = common::keygen(&dir.join("id"));
     common::keygen(&dir.join("other"));
+    common::keygen_raw(&dir.join("p256"), "ecdsa", "256");
+    common::keygen_raw(&dir.join("ed25519"), "ed25519", "256");
     let mut config = Config::new(HostKey::generate().unwrap(), AuthorizedKeys::from(vec![id]));
     #[cfg(target_os = "linux")]
     {
@@ -85,7 +88,7 @@ impl Fixture {
                 "ConnectTimeout=10",
             ]);
         if self.warn_option {
-            // curve25519-sha256 is not post-quantum; OpenSSH 10.1+ says so.
+            // ecdh-sha2-nistp384 is not post-quantum; OpenSSH 10.1+ says so.
             cmd.args(["-o", "WarnWeakCrypto=no"]);
         }
         cmd.args(args).kill_on_drop(true);
@@ -129,12 +132,15 @@ async fn unknown_key_is_rejected() {
     let Some(fx) = start(|_| {}).await else {
         return;
     };
-    let out = fx.run("other", &["tester@127.0.0.1", "true"]).await;
-    assert_eq!(out.status.code(), Some(255));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("Permission denied (publickey)"),
-        "{out:?}"
-    );
+    // A P-384 key that is not authorized, and keys of other types.
+    for key in ["other", "p256", "ed25519"] {
+        let out = fx.run(key, &["tester@127.0.0.1", "true"]).await;
+        assert_eq!(out.status.code(), Some(255), "{key}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Permission denied (publickey)"),
+            "{key}: {out:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

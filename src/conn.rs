@@ -12,8 +12,8 @@
 //! have room for it.
 
 use crate::kex::{self, Ephemeral, Role};
-use crate::keys::PublicKey;
-use crate::sha256::Sha256;
+use crate::keys::{POINT_LEN, PublicKey};
+use crate::sha384::Sha384;
 use crate::transport::{Keys, OVERHEAD, RxBuf, TxBuf};
 use crate::wire::{Buf, Hash, Msg, Put, Res, msg, reason};
 use crate::{Config, Error, VERSION, rng};
@@ -464,7 +464,7 @@ enum Kex {
     },
     /// Both KEXINITs seen (H started); waiting for KEX_ECDH_INIT.
     AwaitInit {
-        hash: Sha256,
+        hash: Sha384,
     },
     /// We sent KEX_ECDH_REPLY and NEWKEYS; waiting for the peer's NEWKEYS.
     AwaitNewKeys {
@@ -553,7 +553,7 @@ struct Core<'a> {
     peer_version_len: usize,
     version_done: bool,
     kex: Kex,
-    session_id: Option<[u8; 32]>,
+    session_id: Option<[u8; kex::HASH_LEN]>,
     strict: bool,
     /// The peer's guessed KEX packet must be ignored.
     skip_next: bool,
@@ -736,7 +736,7 @@ impl Core<'_> {
             }
         }
         self.skip_next = peer.wrong_guess;
-        let mut hash = Sha256::new();
+        let mut hash = Sha384::new();
         let host = self.cfg.host_key.public_key().blob();
         let res: Res = (|| {
             let mut w = Hash(&mut hash);
@@ -756,17 +756,17 @@ impl Core<'_> {
             Kex::AwaitInit { hash } => hash,
             _ => return Err(Error::Protocol("unexpected KEX_ECDH_INIT")),
         };
-        let q_c = m.fixed_string::<32>()?;
+        let q_c = m.fixed_string::<POINT_LEN>()?;
         m.end()?;
         let (q_s, k) = Ephemeral::exchange(&q_c)?;
         let h = kex::finish_hash(hash, &q_c, &q_s, &k)?;
         let session_id = *self.session_id.get_or_insert(h);
-        let signature = self.cfg.host_key.sign(&h);
+        let signature = self.cfg.host_key.sign(&h)?;
         let host = self.cfg.host_key.public_key().blob();
         self.send(msg::KEX_ECDH_REPLY, |w| {
             w.put_string(&host)?;
             w.put_string(&q_s)?;
-            w.put_string(&signature)
+            w.put_string(signature.as_bytes())
         })?;
         self.send(msg::NEWKEYS, |_| Ok(()))?;
         let (client_to_server, server_to_client) = kex::derive_keys(&k, &h, &session_id)?;
@@ -854,8 +854,10 @@ impl Core<'_> {
                         w.put_string(blob)
                     });
                 };
-                let session_id = self.session_id.unwrap_or_default();
-                let id_len = 32u32.to_be_bytes();
+                let session_id = self.session_id.unwrap_or([0; kex::HASH_LEN]);
+                let id_len = u32::try_from(session_id.len())
+                    .unwrap_or_default()
+                    .to_be_bytes();
                 let request = payload.get(..signed_len).unwrap_or_default();
                 if key.verify(&[&id_len, &session_id, request], signature) {
                     if let Some(dst) = self.user.get_mut(..user.len()) {

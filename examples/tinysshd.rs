@@ -4,13 +4,14 @@
 //! tinysshd --authorized-keys PATH [--listen ADDR] [--host-key PATH] [--shell PATH]
 //! ```
 //!
-//! Keys are stored as hex. The host key file holds the 32-byte Ed25519 seed
-//! and is generated on first start. The authorized keys file holds one 32-byte
-//! public key per line (`#` starts a comment line); for an OpenSSH key, that
-//! is the last 32 bytes of the base64 blob in its `.pub` file:
+//! Keys are stored as hex. The host key file holds the 48-byte P-384 private
+//! key and is generated on first start. The authorized keys file holds one
+//! 97-byte public key per line (`#` starts a comment line); for an OpenSSH
+//! `ecdsa-sha2-nistp384` key (`ssh-keygen -t ecdsa -b 384`), that is the last
+//! 97 bytes of the base64 blob in its `.pub` file:
 //!
 //! ```text
-//! cut -d' ' -f2 ~/.ssh/id_ed25519.pub | base64 -d | tail -c 32 | od -An -tx1 | tr -d ' \n'
+//! cut -d' ' -f2 ~/.ssh/id_ecdsa.pub | base64 -d | tail -c 97 | od -An -tx1 | tr -d ' \n'
 //! ```
 
 use std::error::Error;
@@ -42,10 +43,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let authorized = authorized.ok_or(USAGE)?;
 
     let key = match std::fs::read_to_string(&host_key) {
-        Ok(text) => HostKey::from_seed(&parse_hex(&text).ok_or_else(|| bad_key(&host_key, 1))?),
+        Ok(text) => parse_hex(&text)
+            .and_then(|bytes| HostKey::from_bytes(&bytes))
+            .ok_or_else(|| bad_key(&host_key, 1, "a P-384 private key (96 hex digits)"))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let key = HostKey::generate()?;
-            write_private(&host_key, &format!("{}\n", hex(&key.to_seed())))?;
+            write_private(&host_key, &format!("{}\n", hex(&key.to_bytes())))?;
             eprintln!("generated host key {}", host_key.display());
             key
         }
@@ -57,8 +60,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let bytes = parse_hex(line).ok_or_else(|| bad_key(&authorized, n + 1))?;
-        keys.push(PublicKey::from_bytes(bytes));
+        let key = parse_hex(line).and_then(|bytes| PublicKey::from_bytes(&bytes));
+        keys.push(
+            key.ok_or_else(|| bad_key(&authorized, n + 1, "a P-384 public key (194 hex digits)"))?,
+        );
     }
     if keys.keys().is_empty() {
         return Err(format!("no keys in {}", authorized.display()).into());
@@ -82,17 +87,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     })
 }
 
-fn bad_key(path: &Path, line: usize) -> String {
-    format!("{}:{line}: expected 64 hex digits", path.display())
+fn bad_key(path: &Path, line: usize, expected: &str) -> String {
+    format!("{}:{line}: expected {expected}", path.display())
 }
 
-/// Parses exactly 32 bytes written as 64 hex digits.
-fn parse_hex(text: &str) -> Option<[u8; 32]> {
+/// Parses exactly `N` bytes written as `2N` hex digits.
+fn parse_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
     let text = text.trim();
-    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if text.len() != 2 * N || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let mut out = [0u8; 32];
+    let mut out = [0u8; N];
     for (i, byte) in out.iter_mut().enumerate() {
         *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
     }

@@ -6,30 +6,36 @@ implements the subset of RFC 4253, RFC 4252 and RFC 4254 with a single cryptogra
 
 | Purpose          | Algorithm                                                  |
 |------------------|------------------------------------------------------------|
-| Key exchange     | `curve25519-sha256` (plus OpenSSH strict KEX)              |
-| Host / user keys | `ssh-ed25519`                                              |
+| Key exchange     | `ecdh-sha2-nistp384` (plus OpenSSH strict KEX)             |
+| Host / user keys | `ecdsa-sha2-nistp384`                                      |
 | Cipher + MAC     | `aes128-gcm@openssh.com` (no separate MAC is advertised)   |
 | Compression      | `none`                                                     |
+
+P-384 is the only elliptic curve: P-256 is no longer considered safe, and
+neither is the other 256-bit curve, Curve25519 (X25519 and Ed25519), so
+clients that offer only those are refused.
 
 Supported: `publickey` authentication (query and signed forms), one `session`
 channel at a time with `pty-req`, `shell`, `exec`, `window-change` and
 `exit-status`, window flow control, and rekeying in both directions.
 
-Requires x86-64 with AVX2, BMI2, ADX, AES-NI, PCLMULQDQ, VAES, VPCLMULQDQ
-and SHA-NI (AMD Zen 3+, Intel Ice Lake+). tinyssh is compiled for exactly
-that, with no run-time check or fallback, and refuses to build unless the
-features are enabled. This repository's `.cargo/config.toml` enables them; a
-program that depends on tinyssh needs the same flags, for example:
+Requires x86-64 with AVX2, AES-NI, PCLMULQDQ, VAES and VPCLMULQDQ (AMD Zen 3+,
+Intel Ice Lake+). tinyssh is compiled for exactly that, with no run-time check
+or fallback, and with the formally verified (fiat-crypto) arithmetic of the
+`p384` crate, which a `--cfg` flag selects instead of its default. It refuses
+to build without these flags. This repository's `.cargo/config.toml` sets
+them; a program that depends on tinyssh needs the same flags, for example:
 
 ```sh
-RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq,+sha,+adx" cargo build --release
+RUSTFLAGS='-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq --cfg p384_backend="fiat"' cargo build --release
 ```
 
 Not supported, by design: passwords and other auth methods, port/agent/X11
 forwarding, subsystems (so modern `scp` needs `scp -O`; SFTP is unavailable),
 more than one simultaneous channel, terminal modes from `pty-req` (the pty's
-defaults are used), and key files: keys are raw 32-byte Ed25519 values, and
-storing them is up to the embedding program.
+defaults are used), and key files: keys are raw P-384 values (a 48-byte private
+key, and public keys as 97-byte uncompressed points), and storing them is up to
+the embedding program.
 
 ## Properties
 
@@ -47,47 +53,45 @@ storing them is up to the embedding program.
   connection and its process; the `Config` is shared by reference.
 * **Bounded.** Fixed buffers, a capped number of replies queued during key
   exchange, `max_connections`, `max_auth_attempts` and `login_timeout`.
-* **One dependency.** Only `tokio`. The SSH wire encoding and all of the
-  cryptography are written here, and OS randomness, PTYs and ConPTY use small
-  FFI declarations against libraries `std` already links.
+* **Two dependencies.** `tokio`, and RustCrypto's `p384` for P-384 (pure
+  Rust, about 35 crates with its own dependencies). The SSH wire encoding,
+  AES-GCM and SHA-384 are written here, and OS randomness, PTYs and ConPTY use
+  small FFI declarations against libraries `std` already links.
 * **AVX2 crypto.** AES-128-GCM uses the 256-bit VAES and VPCLMULQDQ
   instructions (`src/cipher/vaes.rs`), about 2.5x faster than the `aes-gcm`
   crate here, whose GHASH has no 256-bit backend and whose CPU detection
-  mistakes VAES for an AVX-512 feature. SHA-256 uses SHA-NI
-  (`src/sha256.rs`).
-* **Curve25519** (`src/curve25519/`). X25519 runs the Montgomery ladder four
-  field elements at a time in AVX2 registers (radix 2^25.5, hand-allocated
-  VPMULUDQ assembly); inversions and square roots use MULX/ADCX/ADOX
-  assembly, with the limbs kept in registers across runs of squarings. Both
-  are ported from a C++ implementation and match its speed. Fixed-base
-  multiplications (ephemeral keys, signing) use a constant-time comb over a
-  precomputed table (ref10-style, 24 KiB), selecting each entry with AVX2
-  compares and blends. The server's ephemeral public key and the shared
-  secret share one inversion (Montgomery's trick). Verification computes
-  `[s]B - [k]A` with the four coordinates of an Edwards point in the four
-  AVX2 lanes (a width-5 NAF for `k`, width 6 for `s` with a precomputed
-  10 KiB table of odd multiples of B; subtraction needs no negated entries),
-  and keeps the usual cofactorless check: the result's encoding must equal
-  R. SHA-512 for Ed25519 is plain scalar code (`src/sha512.rs`). On Zen 3,
-  against `x25519-dalek` and `ed25519-dalek` with their precomputed tables
-  (and decoding the public key for each verification, as SSH does):
+  mistakes VAES for an AVX-512 feature.
+* **P-384** (`src/kex.rs`, `src/keys.rs`). The key exchange and signatures
+  use the `p384` crate with its fiat-crypto field and scalar arithmetic,
+  which is generated together with machine-checked proofs of its
+  correctness. Multiplication by a secret scalar runs in constant time,
+  multiples of the generator (ephemeral keys, signatures) use a table that is
+  built on first use, and ECDSA nonces are deterministic (RFC 6979). The
+  client's public values must be uncompressed points on the curve, and the r
+  and s of a signature must be minimal `mpint`s below the group order; either
+  value of s is accepted, as OpenSSH does not normalize it. SHA-384 is plain
+  scalar code (`src/sha384.rs`). None of it allocates. On Zen 3, the server's
+  share of a login:
 
-  | Operation | tinyssh | dalek |
-  |---|---|---|
-  | X25519 shared secret | 20.8 µs | 39.1 µs |
-  | X25519 public key | 6.7 µs | 11.3 µs |
-  | Server key exchange (both) | 25.5 µs | 50.4 µs |
-  | Ed25519 sign | 7.3 µs | 12.2 µs |
-  | Ed25519 verify | 21.1 µs | 26.9 µs |
+  | Operation | Time |
+  |---|---|
+  | Key exchange (ephemeral key and shared secret) | 850 µs |
+  | Host key signature | 260 µs |
+  | User signature check (decoding the key first) | 700 µs |
+
+  That is about 1.8 ms per login, where the Curve25519 code tinyssh used
+  before took about 55 µs.
 * **Batched I/O.** Process output is read up to 128 KiB at a time, sent as
   several packets in one write, and session pipes are enlarged to 1 MiB.
 
 ## Usage
 
 ```rust
-// seed, admin_key: [u8; 32], stored however the embedding program likes.
-let host_key = tinyssh::HostKey::from_seed(&seed);
-let keys = tinyssh::AuthorizedKeys::from(vec![tinyssh::PublicKey::from_bytes(admin_key)]);
+// private_key: [u8; 48] and admin_key: [u8; 97], stored however the embedding
+// program likes.
+let host_key = tinyssh::HostKey::from_bytes(&private_key).ok_or("invalid host key")?;
+let admin = tinyssh::PublicKey::from_bytes(&admin_key).ok_or("invalid public key")?;
+let keys = tinyssh::AuthorizedKeys::from(vec![admin]);
 let mut config = tinyssh::Config::new(host_key, keys);
 config.rekey_limit = 1 << 30; // defaults: 4 GiB, 2 MiB window, 6 auth attempts, 60 s login
 let config: &'static tinyssh::Config = Box::leak(Box::new(config));
@@ -95,11 +99,16 @@ let listener = tokio::net::TcpListener::bind("0.0.0.0:22").await?;
 tinyssh::serve(listener, config).await // never returns
 ```
 
-`HostKey::generate()` creates a host key from OS randomness; `to_seed()`
-returns the 32 bytes to store. `Config::authorizer` accepts anything
-implementing `Authorizer`, including closures `Fn(&str, &PublicKey) -> bool`;
-`AuthorizedKeys` is a plain list of keys allowed for every user. On Linux,
-`Config::launcher` likewise accepts a `Launcher`, including closures
+A private key is a big-endian integer below the group order, as in an
+OpenSSH `ecdsa-sha2-nistp384` private key file; a public key is an
+uncompressed point (0x04, then x and y), the last 97 bytes of the key blob in
+an OpenSSH `.pub` file. `HostKey::from_bytes` and `PublicKey::from_bytes`
+return `None` for values that are not valid keys. `HostKey::generate()`
+creates a host key from OS randomness; `to_bytes()` returns the 48 bytes to
+store. `Config::authorizer` accepts anything implementing `Authorizer`,
+including closures `Fn(&str, &PublicKey) -> bool`; `AuthorizedKeys` is a
+plain list of keys allowed for every user. On Linux, `Config::launcher`
+likewise accepts a `Launcher`, including closures
 `Fn(&SpawnRequest) -> io::Result<Launch>`, to start sessions the embedding
 program's way (see [Processes](#processes)).
 
@@ -150,18 +159,21 @@ the shell started) is terminated when the session ends.
 
 ### Example daemon
 
-The daemon stores keys as hex: the host key file holds the seed (generated on
-first start), and the authorized keys file holds one public key per line.
-The raw key of an OpenSSH `.pub` file is the end of its base64 blob:
+The daemon stores keys as hex: the host key file holds the 48-byte private
+key (generated on first start; a host key file from before P-384, which held
+a 32-byte Ed25519 seed, is refused and can be deleted to generate a new key),
+and the authorized keys file holds one 97-byte public key per line. The raw
+key of an OpenSSH `ecdsa-sha2-nistp384` `.pub` file, as made by
+`ssh-keygen -t ecdsa -b 384`, is the end of its base64 blob:
 
 ```sh
-cut -d' ' -f2 ~/.ssh/id_ed25519.pub | base64 -d | tail -c 32 | od -An -tx1 | tr -d ' \n' > keys
+cut -d' ' -f2 ~/.ssh/id_ecdsa.pub | base64 -d | tail -c 97 | od -An -tx1 | tr -d ' \n' > keys
 cargo run --release --example tinysshd -- --listen 0.0.0.0:2222 \
     --host-key ./host_key --authorized-keys ./keys
 ssh -p 2222 localhost
 ```
 
-OpenSSH 10.1+ clients warn that `curve25519-sha256` is not post-quantum;
+OpenSSH 10.1+ clients warn that `ecdh-sha2-nistp384` is not post-quantum;
 `-o WarnWeakCrypto=no` silences it.
 
 Every commit to `main` that passes CI is published as a GitHub release with
@@ -177,7 +189,7 @@ tinysshd`, a release build with full debug information.
 cargo test             # everything; OpenSSH interop tests skip if ssh is absent
 cargo clippy --all-targets
 cargo clippy --target x86_64-pc-windows-msvc
-taskset -c 2 cargo test --release --lib -- --ignored --nocapture bench   # curve25519 timings
+taskset -c 2 cargo test --release --lib -- --ignored --nocapture bench   # P-384 and AES-GCM timings
 ```
 
 CI (`.github/workflows/ci.yml`) runs clippy and the tests on Linux and
@@ -188,8 +200,10 @@ targets.
   transport code: full sessions, server- and client-initiated rekeys (down to
   one exchange per packet; at most four before authentication), replies
   deferred during key exchange, window violations, tampered packets, strict
-  KEX, wrong KEX guesses, auth limits, and the wire codec against the RFC
-  4251 examples. The same client also runs over TCP against the real driver
+  KEX, wrong KEX guesses, auth limits, clients that offer only other key
+  exchanges or host key types and user keys of other types (P-256 and
+  Ed25519 included), and the wire codec against the RFC 4251 examples. The
+  same client also runs over TCP against the real driver
   and processes, checking that a session's end is reported while the window
   is closed, that input stops when the shell exits, that closing a session
   hangs up the jobs its shell left behind and reaps the shell, that a
@@ -203,25 +217,16 @@ targets.
   vectors and against the `aes-gcm` crate (a dev-dependency) for every length
   up to 600 bytes and larger
   ones, including rejection of tampered tags, ciphertext and associated data.
-  `src/sha256.rs` and `src/sha512.rs` check the hashes against the FIPS 180-4
-  examples and against the `sha2` crate (a dev-dependency) for every length
-  up to 300 bytes, split at every point.
-* `src/curve25519/` checks the field arithmetic against a big-integer
-  reference (including carry edge cases), the AVX2 ladder step with extreme
-  limbs against its overflow bounds, scalar reduction against long division,
-  X25519 against the RFC 7748 vectors and `x25519-dalek` (non-canonical and
-  small-order points included), and Ed25519 against the RFC 8032 vectors and
-  `ed25519-dalek` (identical keys and signatures; tampered, malleable and
-  small-order cases rejected). Both dalek crates are dev-dependencies only.
-  The ignored `rfc7748_million_iterations` test runs the long RFC vector, and
-  `constant_time` marks the secrets as undefined for Valgrind's memcheck,
-  which then reports any secret-dependent branch or memory address:
-
-  ```sh
-  cargo test --release --lib -- --ignored rfc7748_million_iterations
-  valgrind --error-exitcode=1 target/release/deps/tinyssh-<hash> \
-      --ignored --exact curve25519::tests::constant_time
-  ```
+  `src/sha384.rs` checks SHA-384 against the FIPS 180-4 examples and against
+  the `sha2` crate (a dev-dependency) for every length up to 300 bytes, split
+  at every point.
+* `src/keys.rs` and `src/kex.rs` check P-384 against the RFC 6979 vectors
+  (the keys and deterministic ECDSA signatures with SHA-384, byte for byte in
+  SSH encoding) and the RFC 5903 ECDH vector, and check the OpenSSH encodings
+  of keys and signatures. They also check that the server refuses points that
+  are not on the curve or are compressed, keys that are out of range, tampered
+  signatures, and an r or s that is zero, not below the group order, negative,
+  or not minimally encoded.
 * `steady_state_does_not_allocate` (debug builds) counts allocations while
   megabytes stream through the core with dozens of rekeys.
 * `tests/driver_alloc.rs` (debug builds) counts allocations on every thread
@@ -230,5 +235,6 @@ targets.
   process after 16 MiB of warm-up, with rekeys from both sides. On Windows
   the echo pauses after each MiB, so that writes to it have to wait.
 * `tests/openssh.rs` runs the system `ssh` client against the server: exec,
-  stderr and exit codes, rejected keys, a 12 MiB round trip with rekeys, a
-  40 MB download, and an interactive pty session.
+  stderr and exit codes, rejected keys (an unauthorized P-384 key, and P-256
+  and Ed25519 keys), a 12 MiB round trip with rekeys, a 40 MB download, and an
+  interactive pty session.

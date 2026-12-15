@@ -6,12 +6,12 @@
 //! RFC 4252 (user authentication) and RFC 4254 (connection) with exactly one
 //! cryptographic suite:
 //!
-//! | Purpose            | Algorithm                                  |
-//! |--------------------|--------------------------------------------|
-//! | Key exchange       | `curve25519-sha256` (+ OpenSSH strict KEX) |
-//! | Host / user keys   | `ssh-ed25519`                              |
-//! | Cipher + MAC       | `aes128-gcm@openssh.com`                   |
-//! | Compression        | `none`                                     |
+//! | Purpose            | Algorithm                                   |
+//! |--------------------|---------------------------------------------|
+//! | Key exchange       | `ecdh-sha2-nistp384` (+ OpenSSH strict KEX) |
+//! | Host / user keys   | `ecdsa-sha2-nistp384`                       |
+//! | Cipher + MAC       | `aes128-gcm@openssh.com`                    |
+//! | Compression        | `none`                                      |
 //!
 //! Only `publickey` authentication and a single `session` channel at a time
 //! are supported (`pty-req`, `shell`, `exec` and `window-change` requests,
@@ -21,12 +21,13 @@
 //!
 //! ## Requirements
 //!
-//! x86-64 with AVX2, BMI2, ADX, AES-NI, PCLMULQDQ, VAES, VPCLMULQDQ and SHA-NI
-//! (AMD Zen 3 and later, Intel Ice Lake and later). The cryptography is
-//! written for these instructions, and tinyssh is compiled for them instead
-//! of checking the CPU at run time: the crate does not build unless they are
-//! enabled, for example with
-//! `RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq,+sha,+adx"`
+//! x86-64 with AVX2, AES-NI, PCLMULQDQ, VAES and VPCLMULQDQ (AMD Zen 3 and
+//! later, Intel Ice Lake and later). AES-GCM is written for these
+//! instructions, and tinyssh is compiled for them instead of checking the CPU
+//! at run time. P-384 comes from RustCrypto's `p384` with its formally
+//! verified fiat-crypto arithmetic, which is selected with a `--cfg` flag. The
+//! crate does not build without these flags, for example
+//! `RUSTFLAGS='-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq --cfg p384_backend="fiat"'`
 //! (this repository's `.cargo/config.toml` sets them). Programs that depend on
 //! tinyssh need the same flags.
 //!
@@ -50,10 +51,11 @@
 //!
 //! ```no_run
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! # let (seed, admin_key) = ([0u8; 32], [0u8; 32]);
-//! // Keys are raw Ed25519 bytes; how they are stored is up to the caller.
-//! let host_key = tinyssh::HostKey::from_seed(&seed);
-//! let keys = tinyssh::AuthorizedKeys::from(vec![tinyssh::PublicKey::from_bytes(admin_key)]);
+//! # let (private_key, admin_key) = ([1u8; 48], [4u8; 97]);
+//! // Keys are raw P-384 values; how they are stored is up to the caller.
+//! let host_key = tinyssh::HostKey::from_bytes(&private_key).ok_or("invalid host key")?;
+//! let admin = tinyssh::PublicKey::from_bytes(&admin_key).ok_or("invalid public key")?;
+//! let keys = tinyssh::AuthorizedKeys::from(vec![admin]);
 //! // The config is shared by every connection task for the life of the process.
 //! let config: &'static tinyssh::Config = Box::leak(Box::new(tinyssh::Config::new(host_key, keys)));
 //! let listener = tokio::net::TcpListener::bind("0.0.0.0:22").await?;
@@ -75,41 +77,44 @@
     )
 )]
 
-// Every `unsafe` call into a `#[target_feature]` function or assembly using
-// these instructions relies on this: the features are enabled for the whole
-// build, so the CPU is required to have them anyway. (Rustdoc does not get the
+// Every `unsafe` call into a `#[target_feature]` function using these
+// instructions relies on this: the features are enabled for the whole build,
+// so the CPU is required to have them anyway. (Rustdoc does not get the
 // build's target features, and documentation runs no code.)
 #[cfg(not(any(
     doc,
     all(
         target_arch = "x86_64",
         target_feature = "avx2",
-        target_feature = "bmi2",
-        target_feature = "adx",
         target_feature = "aes",
         target_feature = "pclmulqdq",
         target_feature = "vaes",
         target_feature = "vpclmulqdq",
-        target_feature = "sha",
     )
 )))]
 compile_error!(
-    "tinyssh must be compiled for x86-64 with AVX2, BMI2, ADX, AES-NI, PCLMULQDQ, VAES, \
-     VPCLMULQDQ and SHA-NI: set RUSTFLAGS=\"-C target-cpu=x86-64-v3 \
-     -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq,+sha,+adx\" (see .cargo/config.toml)"
+    "tinyssh must be compiled for x86-64 with AVX2, AES-NI, PCLMULQDQ, VAES and VPCLMULQDQ: \
+     set RUSTFLAGS=\"-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq\" \
+     (see .cargo/config.toml)"
+);
+
+// P-384 arithmetic from p384's fiat-crypto backend, which is formally
+// verified, rather than its default (crypto-bigint's generic Montgomery code).
+#[cfg(not(any(doc, p384_backend = "fiat")))]
+compile_error!(
+    "tinyssh must be compiled with p384's fiat-crypto backend: add \
+     --cfg p384_backend=\"fiat\" to RUSTFLAGS (see .cargo/config.toml)"
 );
 
 mod cipher;
 mod conn;
-mod curve25519;
 mod kex;
 mod keys;
 #[cfg(target_os = "linux")]
 mod launch;
 mod rng;
 mod server;
-mod sha256;
-mod sha512;
+mod sha384;
 mod sys;
 mod transport;
 mod wire;
@@ -132,7 +137,7 @@ pub const VERSION: &str = "SSH-2.0-tinyssh_1.0";
 
 /// Server configuration shared (by reference) between all connections.
 pub struct Config {
-    /// The server's `ssh-ed25519` host key.
+    /// The server's `ecdsa-sha2-nistp384` host key.
     pub host_key: HostKey,
     /// Decides which user/key pairs may log in.
     pub authorizer: Box<dyn Authorizer>,
