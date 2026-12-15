@@ -3,7 +3,7 @@
 //! needed. Nothing here allocates.
 
 use crate::Error;
-use crate::sha256::Sha256;
+use crate::sha384::Sha384;
 
 /// Message numbers (RFC 4250 §4.1).
 pub(crate) mod msg {
@@ -91,6 +91,26 @@ impl<'a> Msg<'a> {
     /// A string that must be exactly `N` bytes long.
     pub(crate) fn fixed_string<const N: usize>(&mut self) -> Result<[u8; N], Error> {
         <[u8; N]>::try_from(self.string()?).map_err(|_| MALFORMED)
+    }
+
+    /// A non-negative `mpint` below 2^(8N), as `N` big-endian bytes.
+    /// Negative values and encodings with unnecessary leading zero bytes are
+    /// refused, as RFC 4251 §5 requires.
+    pub(crate) fn mpint<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let bytes = self.string()?;
+        let digits = match bytes {
+            // The zero byte that keeps a positive value's top bit clear.
+            [0, next, ..] if next & 0x80 != 0 => bytes.get(1..).unwrap_or_default(),
+            [0, ..] => return Err(MALFORMED),
+            [first, ..] if first & 0x80 != 0 => return Err(MALFORMED),
+            _ => bytes,
+        };
+        let mut out = [0; N];
+        let start = N.checked_sub(digits.len()).ok_or(MALFORMED)?;
+        out.get_mut(start..)
+            .ok_or(MALFORMED)?
+            .copy_from_slice(digits);
+        Ok(out)
     }
 
     pub(crate) fn end(&self) -> Result<(), Error> {
@@ -181,8 +201,8 @@ impl Put for Buf<'_> {
     }
 }
 
-/// Feeds encoded data straight into a SHA-256 computation.
-pub(crate) struct Hash<'a>(pub(crate) &'a mut Sha256);
+/// Feeds encoded data straight into a SHA-384 computation.
+pub(crate) struct Hash<'a>(pub(crate) &'a mut Sha384);
 
 impl Put for Hash<'_> {
     fn put_raw(&mut self, bytes: &[u8]) -> Res {

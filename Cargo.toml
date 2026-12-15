@@ -9,6 +9,9 @@ keywords = ["ssh", "server", "pty", "conpty"]
 
 [dependencies]
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "time", "macros"] }
+# P-384 ECDH and ECDSA (src/keys.rs, src/kex.rs). Its precomputed tables of
+# multiples of the generator need `std`.
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "precomputed-tables", "std"] }
 
 # `Notify` wakes a session from thread-pool I/O completions (src/sys/windows.rs).
 [target.'cfg(windows)'.dependencies]
@@ -17,10 +20,8 @@ tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
 [dev-dependencies]
 # Reference implementations for the cryptography tests only.
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes"] }
-ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"] }
 sha2 = { version = "0.11.1", default-features = false }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "io-util", "process"] }
-x25519-dalek = { version = "3.0.0", default-features = false, features = ["precomputed-tables", "static_secrets"] }
 
 # Keep the crypto dependencies fast in debug builds (tests move many megabytes),
 # while tinyssh itself stays a debug build with debug assertions enabled.
@@ -32,3 +33,7 @@ opt-level = 3
 [profile.dist]
 inherits = "release"
 debug = "full"
+
+# src/lib.rs requires p384's fiat-crypto backend (see .cargo/config.toml).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(p384_backend, values("fiat"))'] }
