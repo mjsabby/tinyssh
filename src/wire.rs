@@ -3,7 +3,6 @@
 //! needed. Nothing here allocates.
 
 use crate::Error;
-use crate::sha384::Sha384;
 
 /// Message numbers (RFC 4250 §4.1).
 pub(crate) mod msg {
@@ -15,7 +14,10 @@ pub(crate) mod msg {
     pub(crate) const SERVICE_ACCEPT: u8 = 6;
     pub(crate) const KEXINIT: u8 = 20;
     pub(crate) const NEWKEYS: u8 = 21;
+    /// The client's key exchange value. `SSH_MSG_KEX_HYBRID_INIT` of
+    /// `mlkem768x25519-sha256` has the same number.
     pub(crate) const KEX_ECDH_INIT: u8 = 30;
+    /// The server's reply; also `SSH_MSG_KEX_HYBRID_REPLY`.
     pub(crate) const KEX_ECDH_REPLY: u8 = 31;
     pub(crate) const USERAUTH_REQUEST: u8 = 50;
     pub(crate) const USERAUTH_FAILURE: u8 = 51;
@@ -197,16 +199,6 @@ impl Put for Buf<'_> {
         let dst = self.buf.get_mut(self.len..end).ok_or(Overflow)?;
         dst.copy_from_slice(bytes);
         self.len = end;
-        Ok(())
-    }
-}
-
-/// Feeds encoded data straight into a SHA-384 computation.
-pub(crate) struct Hash<'a>(pub(crate) &'a mut Sha384);
-
-impl Put for Hash<'_> {
-    fn put_raw(&mut self, bytes: &[u8]) -> Res {
-        self.0.update(bytes);
         Ok(())
     }
 }
