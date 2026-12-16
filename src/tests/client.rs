@@ -7,11 +7,10 @@
 
 use crate::Error;
 use crate::cipher::Aead;
-use crate::kex::{self, Ephemeral, Role};
-use crate::keys::{HostKey, POINT_LEN, PublicKey};
-use crate::sha384::Sha384;
+use crate::kex::{self, ClientExchange, Digest, Hasher, Method, Role, Value};
+use crate::keys::{HostKey, PublicKey};
 use crate::transport::{Keys, RxBuf, TxBuf};
-use crate::wire::{Buf, Hash, Msg, Put, Res, msg};
+use crate::wire::{Buf, Msg, Put, Res, first_name, has_name, msg};
 
 pub(crate) const VERSION: &[u8] = b"SSH-2.0-tinyssh-test";
 /// Receive window the client grants the server.
@@ -35,14 +34,29 @@ pub(crate) fn pattern(offset: u64, len: usize) -> &'static [u8] {
     &PATTERN[start..start + len]
 }
 
-/// How the client's KEXINIT deviates from a normal one (negative tests).
+/// The marker with which a client offers strict KEX.
+const STRICT: &[u8] = b"kex-strict-c-v00@openssh.com";
+
+/// A key exchange packet sent right after KEXINIT, without waiting for the
+/// server's, with `first_kex_packet_follows` set.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Guess {
+    /// Not a value of any method: the client's guess must be wrong.
+    Garbage,
+    /// The client's value for the first method on its list.
+    First,
+}
+
+/// How the client's KEXINIT deviates from the default one, which offers
+/// what the server does, in the same order, and strict KEX.
 #[derive(Clone, Copy)]
 pub(crate) struct KexStyle {
+    /// The key exchange methods offered (with the strict KEX marker, or
+    /// strict KEX is off).
     pub(crate) kex: &'static [u8],
     /// The host key algorithms offered.
     pub(crate) host_key: &'static [u8],
-    /// Set `first_kex_packet_follows` and send a (wrong) guessed packet.
-    pub(crate) guess: bool,
+    pub(crate) guess: Option<Guess>,
 }
 
 impl KexStyle {
@@ -51,9 +65,20 @@ impl KexStyle {
         Self {
             kex,
             host_key: kex::HOST_KEY_ALG,
-            guess: false,
+            guess: None,
         }
     }
+}
+
+/// Changes a key exchange value.
+pub(crate) type Tamper = fn(&mut Vec<u8>);
+
+/// The key exchange and host key name-lists of a KEXINIT payload.
+fn name_lists(payload: &[u8]) -> Result<(&[u8], &[u8]), Error> {
+    let mut m = Msg::new(payload);
+    m.u8()?;
+    m.bytes::<16>()?;
+    Ok((m.string()?, m.string()?))
 }
 
 pub(crate) struct Client<'a> {
@@ -71,12 +96,19 @@ pub(crate) struct Client<'a> {
     kexinit_len: usize,
     /// Our KEXINIT is out and our NEWKEYS is not: only KEX messages allowed.
     kex_sent: bool,
-    hash: Option<Sha384>,
-    ephemeral: Option<(Ephemeral, [u8; POINT_LEN])>,
+    hash: Option<Hasher>,
+    /// The exchange in progress: its method, our keys and the value we sent.
+    exchange: Option<(Method, ClientExchange, Value)>,
+    /// That value went out with our KEXINIT, as a guess.
+    guessed: bool,
+    /// Changes our key exchange value on its way out (negative tests).
+    pub(crate) tamper: Option<Tamper>,
     next_rx: Option<Aead>,
     initial: bool,
     strict: bool,
-    pub(crate) session_id: Option<[u8; kex::HASH_LEN]>,
+    /// The method of the last exchange.
+    pub(crate) method: Option<Method>,
+    pub(crate) session_id: Option<Digest>,
     pub(crate) host_key: Option<PublicKey>,
     pub(crate) exchanges: u32,
     server_in_kex: bool,
@@ -137,10 +169,13 @@ impl<'a> Client<'a> {
             kexinit_len: 0,
             kex_sent: false,
             hash: None,
-            ephemeral: None,
+            exchange: None,
+            guessed: false,
+            tamper: None,
             next_rx: None,
             initial: true,
             strict: false,
+            method: None,
             session_id: None,
             host_key: None,
             exchanges: 0,
@@ -206,7 +241,7 @@ impl<'a> Client<'a> {
                 for list in [&b""[..], b"", b"none", b"none", b"", b""] {
                     w.put_string(list)?;
                 }
-                w.put_bool(style.guess)?;
+                w.put_bool(style.guess.is_some())?;
                 w.put_u32(0)
             })(),
         };
@@ -216,13 +251,47 @@ impl<'a> Client<'a> {
         self.tx
             .packet(&mut self.tx_keys, 1024, |w| w.put_raw(payload))?;
         self.kex_sent = true;
-        if style.is_some_and(|s| s.guess) {
-            // A guessed key exchange packet the server must ignore.
-            self.tx.packet(&mut self.tx_keys, 64, |w| {
-                w.put_u8(msg::KEX_ECDH_INIT)?;
-                w.put_string(&[0x55; 32])
-            })?;
+        match style.and_then(|s| s.guess) {
+            Some(Guess::Garbage) => {
+                self.tx.packet(&mut self.tx_keys, 64, |w| {
+                    w.put_u8(msg::KEX_ECDH_INIT)?;
+                    w.put_string(&[0x55; 32])
+                })?;
+            }
+            Some(Guess::First) => {
+                let first = first_name(self.kex_list());
+                let method = Method::choose(first, first).ok_or(Error::Protocol("guess"))?;
+                self.send_value(method)?;
+                self.guessed = true;
+            }
+            None => {}
         }
+        Ok(())
+    }
+
+    /// The key exchange methods this client offers.
+    fn kex_list(&self) -> &'static [u8] {
+        self.style.map_or(kex::KEX_ALGS, |style| style.kex)
+    }
+
+    /// Starts an exchange with `method` and sends our value for it.
+    fn send_value(&mut self, method: Method) -> Result<(), Error> {
+        let (exchange, value) = method.start()?;
+        match self.tamper {
+            None => self.tx.packet(&mut self.tx_keys, 2048, |w| {
+                w.put_u8(msg::KEX_ECDH_INIT)?;
+                w.put_string(value.as_bytes())
+            })?,
+            Some(tamper) => {
+                let mut forged = value.as_bytes().to_vec();
+                tamper(&mut forged);
+                self.tx.packet(&mut self.tx_keys, 2048, |w| {
+                    w.put_u8(msg::KEX_ECDH_INIT)?;
+                    w.put_string(&forged)
+                })?;
+            }
+        }
+        self.exchange = Some((method, exchange, value));
         Ok(())
     }
 
@@ -384,58 +453,65 @@ impl<'a> Client<'a> {
             self.send_kexinit()?;
         }
         let peer = kex::negotiate(payload, Role::Client, self.initial)?;
+        let (server_kex, server_host_key) = name_lists(payload)?;
         if self.initial {
-            self.strict = peer.strict;
+            let offered = self.style.is_none_or(|style| has_name(style.kex, STRICT));
+            self.strict = peer.strict && offered;
         }
-        let mut hash = Sha384::new();
+        // RFC 4253 §7.1: the first method on our list that the server has.
+        let Some(method) = Method::choose(self.kex_list(), server_kex) else {
+            // Nothing in common: the server disconnects.
+            return Ok(());
+        };
+        let mut hash = Hasher::new(method);
         let res: Res = (|| {
-            let mut w = Hash(&mut hash);
-            w.put_string(VERSION)?;
-            w.put_string(&self.server_version[..self.server_version_len])?;
-            w.put_string(&self.kexinit[..self.kexinit_len])?;
-            w.put_string(payload)
+            hash.put_string(VERSION)?;
+            hash.put_string(&self.server_version[..self.server_version_len])?;
+            hash.put_string(&self.kexinit[..self.kexinit_len])?;
+            hash.put_string(payload)
         })();
         res.map_err(|_| Error::Protocol("hash"))?;
         self.hash = Some(hash);
-        let (ephemeral, q_c) = Ephemeral::generate()?;
-        self.tx.packet(&mut self.tx_keys, 128, |w| {
-            w.put_u8(msg::KEX_ECDH_INIT)?;
-            w.put_string(&q_c)
-        })?;
-        self.ephemeral = Some((ephemeral, q_c));
+        // A guess is right if both sides put the same method and the same
+        // host key algorithm first; a wrong one is ignored by the server, so
+        // our value is sent (again).
+        let host_key = self.style.map_or(kex::HOST_KEY_ALG, |style| style.host_key);
+        let right = first_name(self.kex_list()) == first_name(server_kex)
+            && first_name(host_key) == first_name(server_host_key);
+        if !(core::mem::take(&mut self.guessed) && right) {
+            self.send_value(method)?;
+        }
         Ok(())
     }
 
     fn on_reply(&mut self, mut m: Msg<'_>) -> Result<(), Error> {
         let host_blob = m.string()?;
-        let q_s = m.fixed_string::<POINT_LEN>()?;
+        let server_value = m.string()?;
         let signature = m.string()?;
         m.end()?;
         let host = PublicKey::from_blob(host_blob).ok_or(Error::Protocol("bad host key"))?;
         if self.host_key.is_some_and(|known| known != host) {
             return Err(Error::Protocol("host key changed"));
         }
-        let (ephemeral, q_c) = self
-            .ephemeral
-            .take()
-            .ok_or(Error::Protocol("early reply"))?;
-        let k = ephemeral.agree(&q_s)?;
+        let (method, exchange, value) =
+            self.exchange.take().ok_or(Error::Protocol("early reply"))?;
+        let k = exchange.finish(server_value)?;
         let mut hash = self.hash.take().ok_or(Error::Protocol("early reply"))?;
-        Hash(&mut hash)
-            .put_string(host_blob)
+        hash.put_string(host_blob)
             .map_err(|_| Error::Protocol("hash"))?;
-        let h = kex::finish_hash(hash, &q_c, &q_s, &k)?;
-        if !host.verify(&[&h], signature) {
+        let h = kex::finish_hash(hash, value.as_bytes(), server_value, &k)?;
+        if !host.verify(&[h.as_bytes()], signature) {
             return Err(Error::Protocol("bad host key signature"));
         }
         self.host_key = Some(host);
         let session_id = *self.session_id.get_or_insert(h);
-        let (client_to_server, server_to_client) = kex::derive_keys(&k, &h, &session_id)?;
+        let (client_to_server, server_to_client) = kex::derive_keys(method, &k, &h, &session_id)?;
         self.tx
             .packet(&mut self.tx_keys, 8, |w| w.put_u8(msg::NEWKEYS))?;
         self.tx_keys.install(client_to_server, self.strict);
         self.next_rx = Some(server_to_client);
         self.kex_sent = false;
+        self.method = Some(method);
         Ok(())
     }
 
@@ -469,7 +545,7 @@ impl<'a> Client<'a> {
         }
         let mut data = [0u8; 600];
         let mut w = Buf::new(&mut data);
-        w.put_string(&session_id)
+        w.put_string(session_id.as_bytes())
             .and_then(|()| w.put_raw(request))
             .map_err(|_| Error::Protocol("sign"))?;
         let n = w.len();

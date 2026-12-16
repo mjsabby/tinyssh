@@ -5,9 +5,10 @@
 mod alloc;
 mod client;
 
+use crate::kex::Method;
 use crate::wire::{Put, msg, reason};
 use crate::{Arena, AuthorizedKeys, Config, Connection, Error, Event, HostKey, WinSize};
-use client::{Client, KexStyle, pattern};
+use client::{Client, Guess, KexStyle, pattern};
 
 /// The fake session process: echoes stdin to stdout, like `cat`.
 #[derive(Default)]
@@ -123,6 +124,16 @@ fn setup_with(key: HostKey, adjust: impl FnOnce(&mut Config), style: Option<KexS
 
 fn setup(adjust: impl FnOnce(&mut Config)) -> Harness {
     setup_with(client_key(), adjust, None)
+}
+
+/// A client that offers only `mlkem768x25519-sha256`, with strict KEX.
+const HYBRID_ONLY: KexStyle = KexStyle::kex(b"mlkem768x25519-sha256,kex-strict-c-v00@openssh.com");
+/// A client that offers only `ecdh-sha2-nistp384`, with strict KEX.
+const ECDH_ONLY: KexStyle = KexStyle::kex(b"ecdh-sha2-nistp384,kex-strict-c-v00@openssh.com");
+
+/// A client with `style` and the authorized key.
+fn setup_style(style: KexStyle) -> Harness {
+    setup_with(client_key(), |_| {}, Some(style))
 }
 
 impl Harness {
@@ -932,34 +943,323 @@ fn strict_kex_requires_kexinit_first() {
 
 #[test]
 fn ignore_before_kexinit_is_fine_without_strict_kex() {
+    for kex in [&b"mlkem768x25519-sha256"[..], b"ecdh-sha2-nistp384"] {
+        let mut h = setup(|_| {});
+        ignore_before_kexinit(&mut h, Some(KexStyle::kex(kex)));
+        h.login();
+    }
+}
+
+/// Either method carries a whole session, with rekeys from both sides; the
+/// exchange hash, and so the session identifier, is as long as the method's
+/// hash.
+#[test]
+fn both_key_exchange_methods_work() {
+    for (style, method, hash_len) in [
+        (HYBRID_ONLY, Method::MlKem768X25519, 32),
+        (ECDH_ONLY, Method::EcdhNistp384, 48),
+    ] {
+        let mut h = setup_with(client_key(), |c| c.rekey_limit = 64 * 1024, Some(style));
+        h.login();
+        assert_eq!(h.client.method, Some(method));
+        assert_eq!(h.client.session_id.unwrap().as_bytes().len(), hash_len);
+        h.app.exit_on_eof = Some(0);
+        h.exec(b"cat");
+        h.echo(1 << 20, Some(300 * 1024));
+        assert!(h.client.exchanges >= 16, "{}", h.client.exchanges);
+        h.client.send_eof().unwrap();
+        h.pump().unwrap();
+        assert_eq!(h.client.exit_status, Some(0));
+        assert_eq!((h.client.mismatches, h.client.violations), (0, 0));
+        assert_eq!(h.client.method, Some(method));
+    }
+}
+
+/// The method is the first on the client's list that the server has, so a
+/// client that prefers P-384 gets it, and clients without ML-KEM still
+/// connect. By default (both, in the server's order) it is the hybrid.
+#[test]
+fn the_client_picks_the_key_exchange_method() {
+    use Method::{EcdhNistp384, MlKem768X25519};
+    let cases: [(&'static [u8], Method); 4] = [
+        (b"ecdh-sha2-nistp384,mlkem768x25519-sha256", EcdhNistp384),
+        // OpenSSH 10.
+        (
+            b"mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256,\
+              ecdh-sha2-nistp256,ecdh-sha2-nistp384,kex-strict-c-v00@openssh.com",
+            MlKem768X25519,
+        ),
+        // OpenSSH 9.9 prefers another hybrid, which the server lacks.
+        (
+            b"sntrup761x25519-sha512,mlkem768x25519-sha256,curve25519-sha256,\
+              ecdh-sha2-nistp384,kex-strict-c-v00@openssh.com",
+            MlKem768X25519,
+        ),
+        // OpenSSH 9.8 and older: no ML-KEM.
+        (
+            b"sntrup761x25519-sha512@openssh.com,curve25519-sha256,ecdh-sha2-nistp256,\
+              ecdh-sha2-nistp384,ecdh-sha2-nistp521,kex-strict-c-v00@openssh.com",
+            EcdhNistp384,
+        ),
+    ];
+    for (kex, method) in cases {
+        let mut h = setup_style(KexStyle::kex(kex));
+        h.login();
+        assert_eq!(h.client.method, Some(method));
+        h.exec(b"cat");
+        h.echo(10_000, None);
+        assert_eq!(h.client.mismatches, 0);
+    }
     let mut h = setup(|_| {});
-    ignore_before_kexinit(&mut h, Some(KexStyle::kex(b"ecdh-sha2-nistp384")));
     h.login();
+    assert_eq!(h.client.method, Some(MlKem768X25519));
+}
+
+/// A re-exchange may use the other method, whichever side starts it. The
+/// session identifier stays the first exchange hash, whatever its length,
+/// also for authentication.
+#[test]
+fn rekeys_may_change_the_method() {
+    let hybrid = (HYBRID_ONLY, Method::MlKem768X25519, 32);
+    let ecdh = (ECDH_ONLY, Method::EcdhNistp384, 48);
+    for (first, second) in [(hybrid, ecdh), (ecdh, hybrid)] {
+        let mut h = setup_style(first.0);
+        h.pump().unwrap();
+        let id = h.client.session_id.unwrap();
+        assert_eq!(id.as_bytes().len(), first.2);
+        assert_eq!(h.client.method, Some(first.1));
+        h.client.style = Some(second.0);
+        h.client.rekey().unwrap();
+        h.pump().unwrap();
+        assert_eq!((h.client.exchanges, h.client.method), (2, Some(second.1)));
+        h.login();
+        h.exec(b"cat");
+        h.echo(100_000, None);
+        h.client.style = Some(first.0);
+        h.client.rekey().unwrap();
+        h.echo(100_000, None);
+        assert_eq!((h.client.exchanges, h.client.method), (3, Some(first.1)));
+        // The server starts one, and the client answers with another list.
+        h.client.style = Some(second.0);
+        h.server.force_rekey().unwrap();
+        h.echo(100_000, None);
+        assert_eq!((h.client.exchanges, h.client.method), (4, Some(second.1)));
+        assert_eq!(h.client.session_id.unwrap().as_bytes(), id.as_bytes());
+        assert_eq!((h.client.mismatches, h.client.violations), (0, 0));
+    }
+}
+
+/// The client's value is taken once per exchange and only during one: a
+/// second one, and one outside of a key exchange, end the connection.
+#[test]
+fn stray_key_exchange_values_are_refused() {
+    let value = |h: &mut Harness| {
+        let client = &mut h.client;
+        client
+            .tx
+            .packet(&mut client.tx_keys, 2048, |w| {
+                w.put_u8(msg::KEX_ECDH_INIT)?;
+                w.put_string(&[4; 1216])
+            })
+            .unwrap();
+    };
+    let unexpected = |result: Result<(), Error>| {
+        assert!(
+            matches!(
+                result,
+                Err(Error::Protocol("unexpected key exchange message"))
+            ),
+            "{result:?}"
+        );
+    };
+    for style in [HYBRID_ONLY, ECDH_ONLY] {
+        // The client answers the server's KEXINIT with its value, and
+        // another one follows.
+        let mut h = setup_style(style);
+        let n = h.client.feed(h.server.write_buf());
+        h.server.write_done(n);
+        h.client.process().unwrap();
+        value(&mut h);
+        unexpected(h.pump());
+        // After the exchange, and after the login.
+        let mut h = setup_style(style);
+        h.pump().unwrap();
+        value(&mut h);
+        unexpected(h.pump());
+        let mut h = setup_style(style);
+        h.login();
+        value(&mut h);
+        unexpected(h.pump());
+    }
+}
+
+/// The key exchange reply (1.4 kB with ML-KEM), NEWKEYS and a full queue of
+/// replies that waited for them fit in the space kept for control messages
+/// while output fills the rest of the send buffer.
+#[test]
+fn key_exchange_fits_beside_a_full_send_buffer() {
+    // The client's value follows its KEXINIT at once (a right guess), so
+    // the server answers everything in one go.
+    let style = KexStyle {
+        guess: Some(Guess::First),
+        ..HYBRID_ONLY
+    };
+    let mut h = setup_style(style);
+    h.login();
+    h.exec(b"cat");
+    // Output that the client does not read, as much as the server takes.
+    let mut sent = 0;
+    loop {
+        let room = h.server.output_room().min(32 * 1024);
+        if room == 0 {
+            break;
+        }
+        h.server.output(false, pattern(sent, room)).unwrap();
+        sent += room as u64;
+    }
+    assert!(sent > 200 * 1024, "{sent}");
+    // The server starts a key exchange: its KEXINIT waits behind the output.
+    h.server.force_rekey().unwrap();
+    // The client reads a little, so that the server takes input again, but
+    // does not get as far as the KEXINIT.
+    let n = h.client.feed(&h.server.write_buf()[..600]);
+    h.server.write_done(n);
+    h.client.process().unwrap();
+    // As many requests as replies may wait, then the client's own KEXINIT
+    // and value.
+    for _ in 0..32 {
+        h.client.global_request(true).unwrap();
+    }
+    h.client.rekey().unwrap();
+    h.deliver_to_server().unwrap();
+    h.pump().unwrap();
+    assert_eq!((h.client.exchanges, h.client.request_failures), (2, 32));
+    assert_eq!(h.client.received, sent);
+    assert_eq!((h.client.mismatches, h.client.violations), (0, 0));
+    h.echo(10_000, None);
+}
+
+/// Values of the wrong length, ML-KEM keys with coefficients that are not
+/// below the modulus, X25519 public keys of small order and points that are
+/// not on P-384 fail the key exchange.
+#[test]
+fn invalid_key_exchange_values_fail_the_exchange() {
+    let hybrid = "invalid mlkem768x25519-sha256 public key";
+    let ecdh = "invalid ecdh-sha2-nistp384 public key";
+    let cases: [(KexStyle, client::Tamper, &str); 9] = [
+        (HYBRID_ONLY, |v| v.truncate(1215), hybrid),
+        (HYBRID_ONLY, |v| v.push(0), hybrid),
+        (HYBRID_ONLY, |v| v.truncate(1184), hybrid),
+        (HYBRID_ONLY, |v| v.clear(), hybrid),
+        // The first coefficient becomes 4095.
+        (HYBRID_ONLY, |v| v[..2].fill(0xff), hybrid),
+        // The X25519 public key becomes 0, which has small order.
+        (HYBRID_ONLY, |v| v[1184..].fill(0), hybrid),
+        (ECDH_ONLY, |v| v.truncate(96), ecdh),
+        (ECDH_ONLY, |v| v[96] ^= 1, ecdh),
+        // A value of the other method.
+        (ECDH_ONLY, |v| v.resize(1216, 4), ecdh),
+    ];
+    for (style, tamper, text) in cases {
+        let mut h = setup_with(client_key(), |_| {}, None);
+        h.client = new_client(client_key(), Some(style));
+        h.client.tamper = Some(tamper);
+        h.client.start().unwrap();
+        let err = h.pump().unwrap_err();
+        assert!(matches!(err, Error::Protocol(t) if t == text), "{err}");
+        assert!(h.server.is_closed());
+        let _ = h.pump();
+        assert_eq!(h.client.disconnect, Some(reason::KEY_EXCHANGE_FAILED));
+        assert!(h.client.session_id.is_none());
+    }
+    // Anything after the value is a malformed message.
+    let mut h = setup(|_| {});
+    let client = &mut h.client;
+    client
+        .tx
+        .packet(&mut client.tx_keys, 2048, |w| {
+            w.put_u8(msg::KEX_ECDH_INIT)?;
+            w.put_string(&[0; 1216])?;
+            w.put_u8(0)
+        })
+        .unwrap();
+    assert!(matches!(
+        h.pump(),
+        Err(Error::Protocol("malformed message"))
+    ));
 }
 
 #[test]
 fn wrong_kex_guess_is_ignored() {
-    // Like OpenSSH: Curve25519 first, P-384 further down the list.
+    // Like OpenSSH 9.8: Curve25519 first, P-384 further down the list.
     let style = KexStyle {
-        guess: true,
+        guess: Some(Guess::Garbage),
         ..KexStyle::kex(b"curve25519-sha256,ecdh-sha2-nistp256,ecdh-sha2-nistp384")
     };
-    let mut h = setup_with(client_key(), |_| {}, Some(style));
+    let mut h = setup_style(style);
     h.login();
+    assert_eq!(h.client.method, Some(Method::EcdhNistp384));
     h.exec(b"cat");
     h.echo(10_000, None);
     assert_eq!(h.client.mismatches, 0);
 }
 
-/// Only P-384 is accepted: clients offering other key exchanges (P-256 and
-/// Curve25519 included) or other host key types are disconnected.
+/// A guessed packet counts only if both sides list the same method and the
+/// same host key algorithm first (RFC 4253 §7). A client that guesses P-384
+/// is wrong although that method is then used: its guess is ignored and it
+/// sends the value again. The same goes for a guess with another host key
+/// algorithm first.
+#[test]
+fn kex_guesses_are_right_only_for_the_preferred_algorithms() {
+    use Method::{EcdhNistp384, MlKem768X25519};
+    let guess = |kex, host_key| KexStyle {
+        guess: Some(Guess::First),
+        host_key,
+        ..KexStyle::kex(kex)
+    };
+    let p384 = crate::kex::HOST_KEY_ALG;
+    for (style, method) in [
+        (guess(crate::kex::KEX_ALGS, p384), MlKem768X25519),
+        (
+            guess(b"mlkem768x25519-sha256,kex-strict-c-v00@openssh.com", p384),
+            MlKem768X25519,
+        ),
+        (
+            guess(b"ecdh-sha2-nistp384,mlkem768x25519-sha256", p384),
+            EcdhNistp384,
+        ),
+        (guess(b"ecdh-sha2-nistp384", p384), EcdhNistp384),
+        (
+            guess(b"mlkem768x25519-sha256", b"ssh-ed25519,ecdsa-sha2-nistp384"),
+            MlKem768X25519,
+        ),
+    ] {
+        let mut h = setup_style(style);
+        h.login();
+        assert_eq!(h.client.method, Some(method));
+        // Guesses in re-exchanges follow the same rule.
+        h.client.rekey().unwrap();
+        h.pump().unwrap();
+        assert_eq!(h.client.exchanges, 2);
+        h.exec(b"cat");
+        h.echo(10_000, None);
+        assert_eq!((h.client.mismatches, h.client.violations), (0, 0));
+    }
+}
+
+/// Clients that offer neither of the two key exchange methods (only
+/// Curve25519 or P-256, say, or other post-quantum hybrids), or no P-384
+/// host key algorithm, are disconnected.
 #[test]
 fn no_common_algorithm_disconnects() {
-    let kex = |kex| (KexStyle::kex(kex), "need ecdh-sha2-nistp384");
+    let kex = |kex| {
+        let need = "need mlkem768x25519-sha256 or ecdh-sha2-nistp384";
+        (KexStyle::kex(kex), need)
+    };
     let host_key = |host_key| {
         let style = KexStyle {
             host_key,
-            ..KexStyle::kex(crate::kex::KEX)
+            ..KexStyle::kex(crate::kex::KEX_ALGS)
         };
         (style, "need ecdsa-sha2-nistp384")
     };
@@ -967,6 +1267,8 @@ fn no_common_algorithm_disconnects() {
         kex(b"diffie-hellman-group14-sha256"),
         kex(b"ecdh-sha2-nistp256,ecdh-sha2-nistp521"),
         kex(b"curve25519-sha256,curve25519-sha256@libssh.org"),
+        kex(b"sntrup761x25519-sha512,mlkem768nistp256-sha256,mlkem1024nistp384-sha384"),
+        kex(b"kex-strict-c-v00@openssh.com"),
         host_key(b"ssh-ed25519,ecdsa-sha2-nistp256"),
         host_key(b"rsa-sha2-512"),
     ] {
@@ -1107,11 +1409,19 @@ fn built_for_avx2_with_aes_ni() {
 }
 
 /// Once a session is streaming nothing allocates: not the server core, not
-/// rekeying in either direction, not flow control or channel requests.
+/// rekeying in either direction with either method, not flow control or
+/// channel requests.
 #[test]
 #[cfg(debug_assertions)]
 fn steady_state_does_not_allocate() {
-    let mut h = setup(|c| c.rekey_limit = 128 * 1024);
+    for style in [HYBRID_ONLY, ECDH_ONLY] {
+        steady_state(style);
+    }
+}
+
+#[cfg(debug_assertions)]
+fn steady_state(style: KexStyle) {
+    let mut h = setup_with(client_key(), |c| c.rekey_limit = 128 * 1024, Some(style));
     h.login();
     h.exec(b"cat");
     // Warm up every path once.

@@ -3,15 +3,19 @@
 //! A deliberately small SSHv2 **server** library for interactive shell access,
 //! meant to be embedded (for example in a Linux distribution's init) rather
 //! than configured. It implements a minimal subset of RFC 4253 (transport),
-//! RFC 4252 (user authentication) and RFC 4254 (connection) with exactly one
-//! cryptographic suite:
+//! RFC 4252 (user authentication) and RFC 4254 (connection) with a fixed set
+//! of algorithms:
 //!
-//! | Purpose            | Algorithm                                   |
-//! |--------------------|---------------------------------------------|
-//! | Key exchange       | `ecdh-sha2-nistp384` (+ OpenSSH strict KEX) |
-//! | Host / user keys   | `ecdsa-sha2-nistp384`                       |
-//! | Cipher + MAC       | `aes128-gcm@openssh.com`                    |
-//! | Compression        | `none`                                      |
+//! | Purpose            | Algorithm                                            |
+//! |--------------------|------------------------------------------------------|
+//! | Key exchange       | `mlkem768x25519-sha256` or `ecdh-sha2-nistp384` (+ OpenSSH strict KEX) |
+//! | Host / user keys   | `ecdsa-sha2-nistp384`                                |
+//! | Cipher + MAC       | `aes128-gcm@openssh.com`                             |
+//! | Compression        | `none`                                               |
+//!
+//! The first of these two methods on the client's list wins. OpenSSH 9.9
+//! and later prefer the post-quantum hybrid (ML-KEM-768 with X25519) by
+//! default. A client that lists P-384 first uses it even if it offers both.
 //!
 //! Only `publickey` authentication and a single `session` channel at a time
 //! are supported (`pty-req`, `shell`, `exec` and `window-change` requests,
@@ -24,10 +28,11 @@
 //! x86-64 with AVX2, AES-NI, PCLMULQDQ, VAES and VPCLMULQDQ (AMD Zen 3 and
 //! later, Intel Ice Lake and later). AES-GCM is written for these
 //! instructions, and tinyssh is compiled for them instead of checking the CPU
-//! at run time. P-384 comes from RustCrypto's `p384` with its formally
-//! verified fiat-crypto arithmetic, which is selected with a `--cfg` flag. The
-//! crate does not build without these flags, for example
-//! `RUSTFLAGS='-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq --cfg p384_backend="fiat"'`
+//! at run time. P-384 comes from RustCrypto's `p384` and X25519 from
+//! `curve25519-dalek`, both with their formally verified fiat-crypto field
+//! arithmetic, which is selected with a `--cfg` flag each. The crate does not
+//! build without these flags, for example
+//! `RUSTFLAGS='-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq --cfg p384_backend="fiat" --cfg curve25519_dalek_backend="fiat"'`
 //! (this repository's `.cargo/config.toml` sets them). Programs that depend on
 //! tinyssh need the same flags.
 //!
@@ -106,6 +111,14 @@ compile_error!(
      --cfg p384_backend=\"fiat\" to RUSTFLAGS (see .cargo/config.toml)"
 );
 
+// Likewise the Curve25519 field arithmetic of X25519, instead of
+// curve25519-dalek's own serial and AVX2 code.
+#[cfg(not(any(doc, curve25519_dalek_backend = "fiat")))]
+compile_error!(
+    "tinyssh must be compiled with curve25519-dalek's fiat-crypto backend: add \
+     --cfg curve25519_dalek_backend=\"fiat\" to RUSTFLAGS (see .cargo/config.toml)"
+);
+
 mod cipher;
 mod conn;
 mod kex;
@@ -114,6 +127,7 @@ mod keys;
 mod launch;
 mod rng;
 mod server;
+mod sha256;
 mod sha384;
 mod sys;
 mod transport;

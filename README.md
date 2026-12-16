@@ -2,18 +2,30 @@
 
 A minimal, panic-free SSHv2 **server** library for interactive shell access,
 built to be embedded (for example in a Linux distribution's init). It
-implements the subset of RFC 4253, RFC 4252 and RFC 4254 with a single cryptographic suite:
+implements the subset of RFC 4253, RFC 4252 and RFC 4254 with a fixed set of
+algorithms: a post-quantum key exchange with one fallback, and one of
+everything else.
 
 | Purpose          | Algorithm                                                  |
 |------------------|------------------------------------------------------------|
-| Key exchange     | `ecdh-sha2-nistp384` (plus OpenSSH strict KEX)             |
+| Key exchange     | `mlkem768x25519-sha256` (post-quantum) or `ecdh-sha2-nistp384` (plus OpenSSH strict KEX) |
 | Host / user keys | `ecdsa-sha2-nistp384`                                      |
 | Cipher + MAC     | `aes128-gcm@openssh.com` (no separate MAC is advertised)   |
 | Compression      | `none`                                                     |
 
-P-384 is the only elliptic curve: P-256 is no longer considered safe, and
-neither is the other 256-bit curve, Curve25519 (X25519 and Ed25519), so
-clients that offer only those are refused.
+The first method on the client's list that tinyssh supports wins (RFC 4253).
+OpenSSH 9.9 and later prefer `mlkem768x25519-sha256` by default. A client
+that lists `ecdh-sha2-nistp384` first uses it even if it offers both.
+
+`mlkem768x25519-sha256` (draft-ietf-sshm-mlkem-hybrid-kex) combines ML-KEM-768
+(FIPS 203) with X25519 to protect recorded sessions against decryption by a
+future quantum computer. Host and user keys are not post-quantum:
+they authenticate a connection when it is made, which a later quantum
+computer does not undo.
+
+tinyssh accepts only P-384 for standalone ECDH and for host and user keys.
+It does not offer P-256, standalone X25519 or Ed25519. X25519 is used only
+in the hybrid, where the shared secret combines its result with ML-KEM's.
 
 Supported: `publickey` authentication (query and signed forms), one `session`
 channel at a time with `pty-req`, `shell`, `exec`, `window-change` and
@@ -21,13 +33,14 @@ channel at a time with `pty-req`, `shell`, `exec`, `window-change` and
 
 Requires x86-64 with AVX2, AES-NI, PCLMULQDQ, VAES and VPCLMULQDQ (AMD Zen 3+,
 Intel Ice Lake+). tinyssh is compiled for exactly that, with no run-time check
-or fallback, and with the formally verified (fiat-crypto) arithmetic of the
-`p384` crate, which a `--cfg` flag selects instead of its default. It refuses
-to build without these flags. This repository's `.cargo/config.toml` sets
-them; a program that depends on tinyssh needs the same flags, for example:
+or fallback, and with the formally verified (fiat-crypto) field arithmetic of
+the `p384` and `curve25519-dalek` crates, which a `--cfg` flag each selects
+instead of their defaults. It refuses to build without these flags. This
+repository's `.cargo/config.toml` sets them; a program that depends on tinyssh
+needs the same flags, for example:
 
 ```sh
-RUSTFLAGS='-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq --cfg p384_backend="fiat"' cargo build --release
+RUSTFLAGS='-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq --cfg p384_backend="fiat" --cfg curve25519_dalek_backend="fiat"' cargo build --release
 ```
 
 Not supported, by design: passwords and other auth methods, port/agent/X11
@@ -53,15 +66,20 @@ the embedding program.
   connection and its process; the `Config` is shared by reference.
 * **Bounded.** Fixed buffers, a capped number of replies queued during key
   exchange, `max_connections`, `max_auth_attempts` and `login_timeout`.
-* **Two dependencies.** `tokio`, and RustCrypto's `p384` for P-384 (pure
-  Rust, about 35 crates with its own dependencies). The SSH wire encoding,
-  AES-GCM and SHA-384 are written here, and OS randomness, PTYs and ConPTY use
-  small FFI declarations against libraries `std` already links.
+* **Four dependencies.** `tokio`; RustCrypto's `p384` for P-384 (pure Rust,
+  about 35 crates with its own dependencies); and `libcrux-ml-kem` and
+  `curve25519-dalek` for the hybrid key exchange (pure Rust, about ten more
+  crates). `Cargo.lock` also names what libcrux uses to verify and test
+  itself (behind `cfg(hax)` and the like), none of which is ever built. The
+  SSH wire encoding, AES-GCM, SHA-256 and SHA-384 are written here, and OS
+  randomness, PTYs and ConPTY use small FFI declarations against libraries
+  `std` already links.
 * **AVX2 crypto.** AES-128-GCM uses the 256-bit VAES and VPCLMULQDQ
   instructions (`src/cipher/vaes.rs`), about 2.5x faster than the `aes-gcm`
   crate here, whose GHASH has no 256-bit backend and whose CPU detection
   mistakes VAES for an AVX-512 feature.
-* **P-384** (`src/kex.rs`, `src/keys.rs`). The key exchange and signatures
+* **P-384** (`src/kex/ecdh.rs`, `src/keys.rs`). The `ecdh-sha2-nistp384`
+  key exchange and the signatures
   use the `p384` crate with its fiat-crypto field and scalar arithmetic,
   which is generated together with machine-checked proofs of its
   correctness. Multiplication by a secret scalar runs in constant time,
@@ -70,17 +88,32 @@ the embedding program.
   client's public values must be uncompressed points on the curve, and the r
   and s of a signature must be minimal `mpint`s below the group order; either
   value of s is accepted, as OpenSSH does not normalize it. SHA-384 is plain
-  scalar code (`src/sha384.rs`). None of it allocates. On Zen 3, the server's
-  share of a login:
+  scalar code (`src/sha384.rs`). None of it allocates.
+* **Post-quantum key exchange** (`src/kex/hybrid.rs`). ML-KEM-768 is
+  `libcrux-ml-kem`, whose portable and AVX2 code is formally verified (with
+  hax and F*) and which OpenSSH uses as well, translated to C; it picks its
+  AVX2 code at run time. X25519 is `curve25519-dalek` with its fiat-crypto
+  field arithmetic, generated and proved like that of P-384. The client's
+  ML-KEM key must pass the check of FIPS 203 (every coefficient below the
+  modulus), and X25519 public keys of small order are refused. The shared
+  secret is the SHA-256 hash of ML-KEM's and X25519's, and goes into the
+  exchange hash and the key derivation as a `string`. The server's ML-KEM
+  ciphertext and X25519 key are made from fresh OS randomness for every
+  exchange. SHA-256 is plain scalar code (`src/sha256.rs`). None of it
+  allocates.
+
+  On Zen 3 (a Threadripper PRO 5955WX at 4.5 GHz), the server's share of a
+  login:
 
   | Operation | Time |
   |---|---|
-  | Key exchange (ephemeral key and shared secret) | 850 µs |
-  | Host key signature | 260 µs |
-  | User signature check (decoding the key first) | 700 µs |
+  | Key exchange, `mlkem768x25519-sha256` (ciphertext, X25519 key and shared secret) | 70 µs |
+  | Key exchange, `ecdh-sha2-nistp384` (ephemeral key and shared secret) | 580 µs |
+  | Host key signature | 180 µs |
+  | User signature check (decoding the key first) | 480 µs |
 
-  That is about 1.8 ms per login, where the Curve25519 code tinyssh used
-  before took about 55 µs.
+  That is about 0.7 ms per login with the hybrid key exchange and 1.2 ms
+  with P-384's.
 * **Batched I/O.** Process output is read up to 128 KiB at a time, sent as
   several packets in one write, and session pipes are enlarged to 1 MiB.
 
@@ -173,8 +206,9 @@ cargo run --release --example tinysshd -- --listen 0.0.0.0:2222 \
 ssh -p 2222 localhost
 ```
 
-OpenSSH 10.1+ clients warn that `ecdh-sha2-nistp384` is not post-quantum;
-`-o WarnWeakCrypto=no` silences it.
+`ssh -v` shows the negotiated method as `kex: algorithm`. OpenSSH 10.1 and
+later warn about a non-post-quantum key exchange when P-384 is selected,
+but not when `mlkem768x25519-sha256` is selected.
 
 Every commit to `main` that passes CI is published as a GitHub release with
 static `tinysshd` binaries for x86-64 Linux (musl) and Windows, their debug
@@ -189,7 +223,7 @@ tinysshd`, a release build with full debug information.
 cargo test             # everything; OpenSSH interop tests skip if ssh is absent
 cargo clippy --all-targets
 cargo clippy --target x86_64-pc-windows-msvc
-taskset -c 2 cargo test --release --lib -- --ignored --nocapture bench   # P-384 and AES-GCM timings
+taskset -c 2 cargo test --release --lib -- --ignored --nocapture bench   # key exchange, P-384 and AES-GCM timings
 ```
 
 CI (`.github/workflows/ci.yml`) runs clippy and the tests on Linux and
@@ -197,12 +231,16 @@ Windows, and the tests again as release builds for the published binaries'
 targets.
 
 * `src/tests/` drives the server with an in-memory client that reuses the
-  transport code: full sessions, server- and client-initiated rekeys (down to
-  one exchange per packet; at most four before authentication), replies
-  deferred during key exchange, window violations, tampered packets, strict
-  KEX, wrong KEX guesses, auth limits, clients that offer only other key
-  exchanges or host key types and user keys of other types (P-256 and
-  Ed25519 included), and the wire codec against the RFC 4251 examples. The
+  transport code: full sessions with either key exchange method, the
+  client's choice between them, server- and client-initiated rekeys (down to
+  one exchange per packet; at most four before authentication; with a
+  change of method; beside a full send buffer), replies deferred during key
+  exchange, window violations, tampered packets, strict KEX, right and wrong
+  KEX guesses, key exchange values that are invalid, of the wrong length or
+  out of place, auth limits,
+  clients that offer only other key exchanges or host key types and user
+  keys of other types (P-256 and Ed25519 included), and the wire codec
+  against the RFC 4251 examples. The
   same client also runs over TCP against the real driver
   and processes, checking that a session's end is reported while the window
   is closed, that input stops when the shell exits, that closing a session
@@ -217,10 +255,20 @@ targets.
   vectors and against the `aes-gcm` crate (a dev-dependency) for every length
   up to 600 bytes and larger
   ones, including rejection of tampered tags, ciphertext and associated data.
-  `src/sha384.rs` checks SHA-384 against the FIPS 180-4 examples and against
-  the `sha2` crate (a dev-dependency) for every length up to 300 bytes, split
-  at every point.
-* `src/keys.rs` and `src/kex.rs` check P-384 against the RFC 6979 vectors
+  `src/sha256.rs` and `src/sha384.rs` check SHA-256 and SHA-384 against the
+  FIPS 180-4 examples and against the `sha2` crate (a dev-dependency) for
+  every length up to 300 bytes, split at every point.
+* `src/kex/hybrid.rs` checks ML-KEM-768 against another implementation of
+  FIPS 203, Go's `crypto/mlkem`: the hash of 10 000 rounds of key
+  generation, encapsulation and decapsulation of an invalid ciphertext, with
+  inputs from a fixed SHAKE-128 stream, is the one in Go's tests. X25519 is
+  checked against the RFC 7748 vectors. It also checks that
+  both sides agree on a shared secret that is the SHA-256 hash (from `sha2`)
+  of ML-KEM's and X25519's, and that ML-KEM keys with a coefficient that is
+  not below the modulus and X25519 public keys of small order are refused.
+  `src/kex.rs` checks the end of the exchange hash and the key derivation
+  of both methods against `sha2`.
+* `src/keys.rs` and `src/kex/ecdh.rs` check P-384 against the RFC 6979 vectors
   (the keys and deterministic ECDSA signatures with SHA-384, byte for byte in
   SSH encoding) and the RFC 5903 ECDH vector, and check the OpenSSH encodings
   of keys and signatures. They also check that the server refuses points that
@@ -228,13 +276,16 @@ targets.
   signatures, and an r or s that is zero, not below the group order, negative,
   or not minimally encoded.
 * `steady_state_does_not_allocate` (debug builds) counts allocations while
-  megabytes stream through the core with dozens of rekeys.
+  megabytes stream through the core with dozens of rekeys, once with each
+  key exchange method.
 * `tests/driver_alloc.rs` (debug builds) counts allocations on every thread
   but the client's (the server's runtime thread and the threads that report
   I/O completions to it) while OpenSSH streams 64 MiB through a binary echo
   process after 16 MiB of warm-up, with rekeys from both sides. On Windows
   the echo pauses after each MiB, so that writes to it have to wait.
 * `tests/openssh.rs` runs the system `ssh` client against the server: exec,
-  stderr and exit codes, rejected keys (an unauthorized P-384 key, and P-256
-  and Ed25519 keys), a 12 MiB round trip with rekeys, a 40 MB download, and an
-  interactive pty session.
+  stderr and exit codes, the first common key exchange method with the
+  client's defaults and explicit lists, no post-quantum warning with the
+  hybrid, rejected keys (an unauthorized P-384 key, and P-256 and Ed25519
+  keys), 12 MiB round trips with client- and server-initiated rekeys for
+  each method, a 40 MB download, and an interactive pty session.

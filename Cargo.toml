@@ -3,15 +3,18 @@ name = "tinyssh"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
-description = "Minimal, panic-free SSHv2 server library: one cipher suite, public-key auth, one interactive session"
+description = "Minimal, panic-free SSHv2 server library: post-quantum key exchange, one cipher, public-key auth, one interactive session"
 categories = ["network-programming"]
 keywords = ["ssh", "server", "pty", "conpty"]
 
 [dependencies]
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "time", "macros"] }
-# P-384 ECDH and ECDSA (src/keys.rs, src/kex.rs). Its precomputed tables of
+# P-384 ECDH and ECDSA (src/keys.rs, src/kex/ecdh.rs). Its precomputed tables of
 # multiples of the generator need `std`.
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "precomputed-tables", "std"] }
+# mlkem768x25519-sha256 (src/kex/hybrid.rs): ML-KEM-768 and X25519.
+libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem768"] }
+curve25519-dalek = { version = "5.1.0", default-features = false, features = ["precomputed-tables", "zeroize"] }
 
 # `Notify` wakes a session from thread-pool I/O completions (src/sys/windows.rs).
 [target.'cfg(windows)'.dependencies]
@@ -21,6 +24,8 @@ tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
 # Reference implementations for the cryptography tests only.
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes"] }
 sha2 = { version = "0.11.1", default-features = false }
+# SHAKE-128 for the ML-KEM test vectors; libcrux-ml-kem depends on it anyway.
+libcrux-sha3 = "0.0.13"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "io-util", "process"] }
 
 # Keep the crypto dependencies fast in debug builds (tests move many megabytes),
@@ -34,6 +39,7 @@ opt-level = 3
 inherits = "release"
 debug = "full"
 
-# src/lib.rs requires p384's fiat-crypto backend (see .cargo/config.toml).
+# src/lib.rs requires the fiat-crypto backends of p384 and curve25519-dalek
+# (see .cargo/config.toml).
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(p384_backend, values("fiat"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(p384_backend, values("fiat"))', 'cfg(curve25519_dalek_backend, values("fiat"))'] }

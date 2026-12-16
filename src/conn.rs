@@ -11,11 +11,10 @@
 //! Process output is only taken when the client's window and the send buffer
 //! have room for it.
 
-use crate::kex::{self, Ephemeral, Role};
-use crate::keys::{POINT_LEN, PublicKey};
-use crate::sha384::Sha384;
+use crate::kex::{self, Digest, Hasher, Method, Role};
+use crate::keys::PublicKey;
 use crate::transport::{Keys, OVERHEAD, RxBuf, TxBuf};
-use crate::wire::{Buf, Hash, Msg, Put, Res, msg, reason};
+use crate::wire::{Buf, Msg, Put, Res, msg, reason};
 use crate::{Config, Error, VERSION, rng};
 use core::ops::Range;
 
@@ -36,8 +35,11 @@ const OUTPUT_BATCH: usize = 128 * 1024;
 /// Send-buffer space kept for control messages: incoming packets are only
 /// processed while this much is free, and channel data never uses it.
 const RESERVE: usize = 16 * 1024;
-/// Upper bound for the payload of any control message we send.
-const CONTROL_MAX: usize = 1024;
+/// Upper bound for the payload of any control message we send. The longest
+/// is the key exchange reply of `mlkem768x25519-sha256`, about 1400 bytes:
+/// the host key, an ML-KEM ciphertext with an X25519 public key, and the
+/// signature.
+const CONTROL_MAX: usize = 2048;
 /// Message, channel, data type and length fields of CHANNEL_EXTENDED_DATA.
 const DATA_HEADER: usize = 1 + 4 + 4 + 4;
 const USER_MAX: usize = 64;
@@ -462,11 +464,13 @@ enum Kex {
     Sent {
         cookie: [u8; 16],
     },
-    /// Both KEXINITs seen (H started); waiting for KEX_ECDH_INIT.
+    /// Both KEXINITs seen (H started); waiting for the client's value of
+    /// the method they agree on (KEX_ECDH_INIT or KEX_HYBRID_INIT).
     AwaitInit {
-        hash: Sha384,
+        method: Method,
+        hash: Hasher,
     },
-    /// We sent KEX_ECDH_REPLY and NEWKEYS; waiting for the peer's NEWKEYS.
+    /// We sent our reply and NEWKEYS; waiting for the peer's NEWKEYS.
     AwaitNewKeys {
         /// Always `Some`; an `Option` so it can be swapped into place.
         next: Option<crate::cipher::Aead>,
@@ -553,7 +557,7 @@ struct Core<'a> {
     peer_version_len: usize,
     version_done: bool,
     kex: Kex,
-    session_id: Option<[u8; kex::HASH_LEN]>,
+    session_id: Option<Digest>,
     strict: bool,
     /// The peer's guessed KEX packet must be ignored.
     skip_next: bool,
@@ -673,7 +677,7 @@ impl Core<'_> {
         match ty {
             msg::IGNORE | msg::DEBUG | msg::UNIMPLEMENTED => Ok(None),
             msg::KEXINIT => none(self.on_kexinit(payload)),
-            msg::KEX_ECDH_INIT => none(self.on_ecdh_init(m)),
+            msg::KEX_ECDH_INIT => none(self.on_kex_init(m)),
             msg::NEWKEYS => none(self.on_newkeys(rx)),
             msg::SERVICE_REQUEST => none(self.on_service_request(m)),
             msg::USERAUTH_REQUEST => none(self.on_userauth(m, payload)),
@@ -736,40 +740,49 @@ impl Core<'_> {
             }
         }
         self.skip_next = peer.wrong_guess;
-        let mut hash = Sha384::new();
+        let method = peer.method;
+        let mut hash = Hasher::new(method);
         let host = self.cfg.host_key.public_key().blob();
         let res: Res = (|| {
-            let mut w = Hash(&mut hash);
-            w.put_string(self.peer_version())?;
-            w.put_string(VERSION.as_bytes())?;
-            w.put_string(payload)?;
-            kex::put_kexinit_string(&mut w, &cookie, Role::Server, initial)?;
-            w.put_string(&host)
+            hash.put_string(self.peer_version())?;
+            hash.put_string(VERSION.as_bytes())?;
+            hash.put_string(payload)?;
+            kex::put_kexinit_string(&mut hash, &cookie, Role::Server, initial)?;
+            hash.put_string(&host)
         })();
         res.map_err(|_| Error::Protocol("exchange hash"))?;
-        self.kex = Kex::AwaitInit { hash };
+        self.kex = Kex::AwaitInit { method, hash };
         Ok(())
     }
 
-    fn on_ecdh_init(&mut self, mut m: Msg<'_>) -> Result<(), Error> {
-        let hash = match core::mem::replace(&mut self.kex, Kex::Idle) {
-            Kex::AwaitInit { hash } => hash,
-            _ => return Err(Error::Protocol("unexpected KEX_ECDH_INIT")),
+    /// The client's key exchange value: `C_INIT` of `mlkem768x25519-sha256`
+    /// or `Q_C` of `ecdh-sha2-nistp384`.
+    fn on_kex_init(&mut self, mut m: Msg<'_>) -> Result<(), Error> {
+        let (method, hash) = match core::mem::replace(&mut self.kex, Kex::Idle) {
+            Kex::AwaitInit { method, hash } => (method, hash),
+            _ => return Err(Error::Protocol("unexpected key exchange message")),
         };
-        let q_c = m.fixed_string::<POINT_LEN>()?;
+        let client = m.string()?;
         m.end()?;
-        let (q_s, k) = Ephemeral::exchange(&q_c)?;
-        let h = kex::finish_hash(hash, &q_c, &q_s, &k)?;
+        // A value of the wrong length or with an invalid public key fails
+        // the key exchange (RFC 8731 §3 and the ML-KEM draft ask for this
+        // reason code).
+        let (server, k) = method.respond(client).inspect_err(|e| {
+            if let Error::Protocol(text) = e {
+                self.disconnect(reason::KEY_EXCHANGE_FAILED, text);
+            }
+        })?;
+        let h = kex::finish_hash(hash, client, server.as_bytes(), &k)?;
         let session_id = *self.session_id.get_or_insert(h);
-        let signature = self.cfg.host_key.sign(&h)?;
+        let signature = self.cfg.host_key.sign(h.as_bytes())?;
         let host = self.cfg.host_key.public_key().blob();
         self.send(msg::KEX_ECDH_REPLY, |w| {
             w.put_string(&host)?;
-            w.put_string(&q_s)?;
+            w.put_string(server.as_bytes())?;
             w.put_string(signature.as_bytes())
         })?;
         self.send(msg::NEWKEYS, |_| Ok(()))?;
-        let (client_to_server, server_to_client) = kex::derive_keys(&k, &h, &session_id)?;
+        let (client_to_server, server_to_client) = kex::derive_keys(method, &k, &h, &session_id)?;
         self.tx_keys.install(server_to_client, self.strict);
         self.kex = Kex::AwaitNewKeys {
             next: Some(client_to_server),
@@ -854,12 +867,17 @@ impl Core<'_> {
                         w.put_string(blob)
                     });
                 };
-                let session_id = self.session_id.unwrap_or([0; kex::HASH_LEN]);
+                // Set by the first key exchange, which comes before any
+                // authentication.
+                let Some(session_id) = self.session_id else {
+                    return Err(Error::Protocol("unexpected USERAUTH_REQUEST"));
+                };
+                let session_id = session_id.as_bytes();
                 let id_len = u32::try_from(session_id.len())
                     .unwrap_or_default()
                     .to_be_bytes();
                 let request = payload.get(..signed_len).unwrap_or_default();
-                if key.verify(&[&id_len, &session_id, request], signature) {
+                if key.verify(&[&id_len, session_id, request], signature) {
                     if let Some(dst) = self.user.get_mut(..user.len()) {
                         dst.copy_from_slice(user.as_bytes());
                         self.user_len = user.len();

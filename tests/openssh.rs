@@ -9,14 +9,18 @@ use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use tinyssh::{AuthorizedKeys, Config, HostKey};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::process::Command;
+
+/// The post-quantum key exchange method, which OpenSSH has since 9.9.
+const HYBRID: &str = "mlkem768x25519-sha256";
+/// The method for clients that prefer P-384 or lack the hybrid.
+const ECDH: &str = "ecdh-sha2-nistp384";
 
 struct Fixture {
     dir: PathBuf,
     port: u16,
-    warn_option: bool,
 }
 
 impl Drop for Fixture {
@@ -53,17 +57,23 @@ async fn start(adjust: impl FnOnce(&mut Config)) -> Option<Fixture> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(tinyssh::serve(listener, config));
-    let warn_option = std::process::Command::new("ssh")
-        .args(["-G", "-o", "WarnWeakCrypto=no", "localhost"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    Some(Fixture {
-        dir,
-        port,
-        warn_option,
-    })
+    Some(Fixture { dir, port })
+}
+
+/// Methods we can explicitly request, not necessarily enabled by default.
+fn client_methods() -> Vec<&'static str> {
+    let out = std::process::Command::new("ssh")
+        .args(["-Q", "kex"])
+        .output()
+        .expect("ssh -Q kex");
+    assert!(out.status.success(), "ssh -Q kex: {out:?}");
+    let list = String::from_utf8_lossy(&out.stdout);
+    let methods: Vec<&str> = [HYBRID, ECDH]
+        .into_iter()
+        .filter(|name| list.lines().any(|line| line.trim() == *name))
+        .collect();
+    assert!(!methods.is_empty(), "ssh has neither method: {list}");
+    methods
 }
 
 impl Fixture {
@@ -87,10 +97,6 @@ impl Fixture {
                 "-o",
                 "ConnectTimeout=10",
             ]);
-        if self.warn_option {
-            // ecdh-sha2-nistp384 is not post-quantum; OpenSSH 10.1+ says so.
-            cmd.args(["-o", "WarnWeakCrypto=no"]);
-        }
         cmd.args(args).kill_on_drop(true);
         cmd
     }
@@ -143,12 +149,79 @@ async fn unknown_key_is_rejected() {
     }
 }
 
+/// `ssh -v` reports the selected method once per key exchange.
+fn check_exchanges(out: &Output, expected: &str, minimum: usize) {
+    let log = String::from_utf8_lossy(&out.stderr);
+    let mut exchanges = 0;
+    for line in log.lines() {
+        if let Some((_, method)) = line.split_once("kex: algorithm: ") {
+            assert_eq!(method.trim(), expected, "{log}");
+            exchanges += 1;
+        }
+    }
+    assert!(exchanges >= minimum, "expected at least {minimum}: {log}");
+    if expected == HYBRID {
+        assert!(!log.contains("not using a post-quantum"), "{log}");
+    }
+}
+
+/// The client's first common method wins, both with its defaults and with
+/// an explicit list. OpenSSH should not warn about the hybrid.
 #[tokio::test(flavor = "multi_thread")]
-async fn stdin_round_trip_with_rekeys_from_both_sides() {
-    // Server rekeys every 512 KiB, the client every 1 MiB.
-    let Some(fx) = start(|c| c.rekey_limit = 512 * 1024).await else {
+async fn key_exchange_follows_client_preference() {
+    let Some(fx) = start(|_| {}).await else {
         return;
     };
+    let methods = client_methods();
+    let config = fx.run("id", &["-G", "tester@127.0.0.1"]).await;
+    assert!(config.status.success(), "ssh -G: {config:?}");
+    let config = String::from_utf8_lossy(&config.stdout);
+    let defaults = config
+        .lines()
+        .find_map(|line| line.strip_prefix("kexalgorithms "))
+        .expect("ssh -G kexalgorithms");
+    let expected = defaults
+        .split(',')
+        .find(|name| methods.contains(name))
+        .unwrap_or_else(|| panic!("no common method in ssh defaults: {defaults}"));
+    let target = ["-v", "tester@127.0.0.1", "exit 3"];
+    let out = fx.run("id", &target).await;
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    check_exchanges(&out, expected, 1);
+    // The client's order decides: the first of its methods that the server
+    // has, wherever that is on the server's list.
+    let mut offers: Vec<(String, &str)> = methods.iter().map(|m| (m.to_string(), *m)).collect();
+    if methods.len() == 2 {
+        offers.push((format!("{ECDH},{HYBRID}"), ECDH));
+        offers.push((format!("{HYBRID},{ECDH}"), HYBRID));
+    }
+    // Use a method this client actually offers so ssh doesn't reject the
+    // option locally before it has talked to the server.
+    if let Some(other) = defaults.split(',').find(|name| !methods.contains(name)) {
+        offers.push((format!("{other},{}", methods.join(",")), methods[0]));
+        let option = format!("KexAlgorithms={other}");
+        let out = fx
+            .run("id", &[&["-o", &option], &target[..]].concat())
+            .await;
+        assert_eq!(out.status.code(), Some(255), "{out:?}");
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            log.contains(&format!("Their offer: {HYBRID},{ECDH}")),
+            "{log}"
+        );
+    }
+    for (offer, method) in offers {
+        let option = format!("KexAlgorithms={offer}");
+        let out = fx
+            .run("id", &[&["-o", &option], &target[..]].concat())
+            .await;
+        assert_eq!(out.status.code(), Some(3), "{offer}: {out:?}");
+        check_exchanges(&out, method, 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stdin_round_trip_with_rekeys_from_both_sides() {
     let input: Vec<u8> = (0..12 << 20)
         .map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
         .collect();
@@ -157,31 +230,48 @@ async fn stdin_round_trip_with_rekeys_from_both_sides() {
     } else {
         "cat"
     };
-    let mut child = fx
-        .ssh("id", &["-o", "RekeyLimit=1M", "tester@127.0.0.1", command])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let data = input.clone();
-    let writer = tokio::spawn(async move {
-        stdin.write_all(&data).await.unwrap();
-        // Dropping stdin sends EOF to the remote process.
-    });
-    let mut echoed = Vec::new();
-    let mut stdout = child.stdout.take().unwrap();
-    let read = stdout.read_to_end(&mut echoed);
-    tokio::time::timeout(Duration::from_secs(120), read)
-        .await
-        .expect("timed out")
-        .unwrap();
-    writer.await.unwrap();
-    let status = child.wait().await.unwrap();
-    assert_eq!(echoed.len(), input.len());
-    assert!(echoed == input, "echoed data differs");
-    assert_eq!(status.code(), Some(0));
+    // Each exchange resets both counters. Keep one limit above the entire
+    // transfer so only the other side can initiate a rekey.
+    for (server_limit, limit) in [(32 << 20, "RekeyLimit=1M"), (512 * 1024, "RekeyLimit=32M")] {
+        let Some(fx) = start(|c| c.rekey_limit = server_limit).await else {
+            return;
+        };
+        for method in client_methods() {
+            let kex = format!("KexAlgorithms={method}");
+            let mut child = fx
+                .ssh(
+                    "id",
+                    &["-v", "-o", &kex, "-o", limit, "tester@127.0.0.1", command],
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let write = async {
+                stdin.write_all(&input).await?;
+                drop(stdin); // EOF for the remote process.
+                Ok(())
+            };
+            let transfer = async { tokio::try_join!(write, child.wait_with_output()) };
+            let ((), out) = tokio::time::timeout(Duration::from_secs(120), transfer)
+                .await
+                .expect("ssh timed out")
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{method}: {limit}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.stdout == input,
+                "{method}: {limit}: echoed data differs"
+            );
+            check_exchanges(&out, method, 2);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
