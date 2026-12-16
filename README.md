@@ -46,9 +46,8 @@ RUSTFLAGS='-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpcl
 Not supported, by design: passwords and other auth methods, port/agent/X11
 forwarding, subsystems (so modern `scp` needs `scp -O`; SFTP is unavailable),
 more than one simultaneous channel, terminal modes from `pty-req` (the pty's
-defaults are used), and key files: keys are raw P-384 values (a 48-byte private
-key, and public keys as 97-byte uncompressed points), and storing them is up to
-the embedding program.
+defaults are used), and key files: tinyssh handles raw P-384 values and binary
+SSH public key blobs, leaving text formats and storage to the embedding program.
 
 ## Properties
 
@@ -65,8 +64,10 @@ the embedding program.
 * **Simple ownership.** No `Arc`, `Rc`, `RefCell` or locks. One task owns a
   connection and its process; the `Config` is shared by reference.
 * **Bounded.** Fixed buffers, a capped number of replies queued during key
-  exchange, `max_connections`, `max_auth_attempts` and `login_timeout`.
-* **Four dependencies.** `tokio`; RustCrypto's `p384` for P-384 (pure Rust,
+  exchange, `max_connections`, `max_auth_attempts` and `login_timeout`. TCP
+  keepalive detects vanished clients without expiring idle shells.
+* **Five direct dependencies.** `tokio` and its `socket2` dependency for TCP
+  keepalive; RustCrypto's `p384` for P-384 (pure Rust,
   about 35 crates with its own dependencies); and `libcrux-ml-kem` and
   `curve25519-dalek` for the hybrid key exchange (pure Rust, about ten more
   crates). `Cargo.lock` also names what libcrux uses to verify and test
@@ -133,19 +134,31 @@ tinyssh::serve(listener, config).await // never returns
 ```
 
 A private key is a big-endian integer below the group order, as in an
-OpenSSH `ecdsa-sha2-nistp384` private key file; a public key is an
-uncompressed point (0x04, then x and y), the last 97 bytes of the key blob in
-an OpenSSH `.pub` file. `HostKey::from_bytes` and `PublicKey::from_bytes`
-return `None` for values that are not valid keys. `HostKey::generate()`
-creates a host key from OS randomness; `to_bytes()` returns the 48 bytes to
-store. `Config::authorizer` accepts anything implementing `Authorizer`,
+OpenSSH `ecdsa-sha2-nistp384` private key file; a public key is a 97-byte
+uncompressed point (0x04, then x and y). `HostKey::from_bytes` and
+`PublicKey::from_bytes` return `None` for values that are not valid keys.
+`HostKey::generate()` creates a host key from OS randomness; `to_bytes()`
+returns the 48 bytes to store. For an OpenSSH `.pub` or `authorized_keys`
+entry, base64-decode the key field and pass the bytes to `PublicKey::from_blob`.
+`PublicKey::blob()` returns those same bytes, the input to SHA-256 for an
+OpenSSH fingerprint.
+
+`Config::authorizer` accepts anything implementing `Authorizer`,
 including closures `Fn(&str, &PublicKey) -> bool`; `AuthorizedKeys` is a
 plain list of keys allowed for every user. On Linux, `Config::launcher`
 likewise accepts a `Launcher`, including closures
 `Fn(&SpawnRequest) -> io::Result<Launch>`, to start sessions the embedding
 program's way (see [Processes](#processes)).
 
-To run your own event loop, use `Arena`, `Connection` and `Event` directly:
+In a custom accept loop, call `config.admit()` before spawning a task. Close
+the connection on `None`; otherwise keep the returned `Admission` until the
+connection ends. This shares `max_connections` with `serve`. Neither
+`serve_connection` nor `Connection::new` reserves a slot on its own.
+
+`serve_connection` calls `configure_stream(&stream)` to set `TCP_NODELAY` and
+enable TCP keepalive (after 60 seconds idle, three probes 10 seconds apart).
+To run your own event loop, call `configure_stream` on the accepted tokio
+stream and use `Arena`, `Connection` and `Event` directly:
 copy socket input into `read_buf()`, call `poll()` until it returns `None`,
 write `write_buf()` to the socket, and move session data with `stdin()`,
 `output()` and `exited()`.
@@ -249,8 +262,8 @@ targets.
   launcher's process gets its environment and working directory, leads its
   session with the terminal as its controlling terminal, and reports a
   failed launch. `tests/driver.rs`
-  checks the login timeout (also against a client flooding a
-  current-thread runtime) and the connection limit.
+  checks TCP keepalive, the login timeout (also against a client flooding a
+  current-thread runtime) and the connection limit shared with custom drivers.
 * `src/cipher/` checks the VAES AES-GCM against the GCM specification's test
   vectors and against the `aes-gcm` crate (a dev-dependency) for every length
   up to 600 bytes and larger

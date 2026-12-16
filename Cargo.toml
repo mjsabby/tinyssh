@@ -9,6 +9,8 @@ keywords = ["ssh", "server", "pty", "conpty"]
 
 [dependencies]
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "time", "macros"] }
+# TCP keepalive on accepted streams; tokio's `net` already builds this with `all`.
+socket2 = { version = "0.6.5", features = ["all"] }
 # P-384 ECDH and ECDSA (src/keys.rs, src/kex/ecdh.rs). Its precomputed tables of
 # multiples of the generator need `std`.
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "precomputed-tables", "std"] }

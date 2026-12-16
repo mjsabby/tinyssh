@@ -1,4 +1,5 @@
-//! Driver limits that need no SSH client: login timeout and connection cap.
+//! Driver checks that need no SSH client: TCP keepalive, login timeout and
+//! connection cap.
 
 use std::time::Duration;
 use tinyssh::{AuthorizedKeys, Config, Error, HostKey};
@@ -20,6 +21,36 @@ async fn read_all(stream: &mut TcpStream) -> Vec<u8> {
         .expect("server kept the connection")
         .unwrap();
     out
+}
+
+#[tokio::test]
+async fn driver_enables_tcp_keepalive() {
+    let config = config(|_| {});
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    // Inspect the same socket once the driver has started sending its banner.
+    let socket = socket2::SockRef::from(&server).try_clone().unwrap();
+    tokio::select! {
+        result = tinyssh::serve_connection(server, config) => panic!("server stopped: {result:?}"),
+        first = client.read_u8() => assert_eq!(first.unwrap(), b'S'),
+    }
+    assert!(socket.tcp_nodelay().unwrap());
+    assert!(socket.keepalive().unwrap());
+    assert_eq!(socket.tcp_keepalive_retries().unwrap(), 3);
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            socket.tcp_keepalive_time().unwrap(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            socket.tcp_keepalive_interval().unwrap(),
+            Duration::from_secs(10)
+        );
+    }
 }
 
 #[tokio::test]
@@ -96,11 +127,18 @@ async fn connections_beyond_the_limit_are_closed() {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(tinyssh::serve(listener, config));
 
+    // A custom driver and `serve` draw from the same pool.
+    let admission = config.admit().unwrap();
+    let mut refused = TcpStream::connect(addr).await.unwrap();
+    assert!(read_all(&mut refused).await.is_empty());
+    drop(admission);
+
     let mut first = TcpStream::connect(addr).await.unwrap();
     let mut banner = [0u8; 8];
     first.read_exact(&mut banner).await.unwrap();
     assert_eq!(&banner, b"SSH-2.0-");
     // The single slot is taken: the next client is turned away at once.
+    assert!(config.admit().is_none());
     let mut second = TcpStream::connect(addr).await.unwrap();
     assert!(read_all(&mut second).await.is_empty());
     // Once the first client leaves, the slot is free again.

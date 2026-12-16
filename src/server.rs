@@ -5,6 +5,7 @@
 use crate::conn::{Arena, Connection, Event};
 use crate::sys::{Chunk, Process};
 use crate::{Config, Error};
+use socket2::{SockRef, TcpKeepalive};
 use std::io;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -35,12 +36,30 @@ pub async fn serve(listener: TcpListener, config: &'static Config) -> ! {
     }
 }
 
-/// Serves one client until it disconnects.
+/// Applies the TCP settings used by [`serve_connection`] to a stream driven
+/// by the embedding program.
+///
+/// Disables Nagle's algorithm and enables TCP keepalive. After 60 seconds
+/// of inactivity the OS probes the peer up to three times, 10 seconds apart.
+/// An idle shell stays connected as long as the peer answers the probes.
+pub fn configure_stream(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(3);
+    SockRef::from(stream).set_tcp_keepalive(&keepalive)
+}
+
+/// Applies [`configure_stream`] and serves one client until it disconnects.
+///
+/// Unlike [`serve`], this does not reserve a connection slot. Call
+/// [`Config::admit`] first to enforce the connection limit in a custom loop.
 ///
 /// Returns `Ok(())` when the client goes away and an error if the connection
 /// failed (protocol violation, I/O error, login timeout).
 pub async fn serve_connection(stream: TcpStream, config: &Config) -> Result<(), Error> {
-    let _ = stream.set_nodelay(true);
+    configure_stream(&stream)?;
     let mut arena = Arena::new(config);
     let (memory, scratch) = arena.split();
     let mut conn = Connection::new(config, memory)?;

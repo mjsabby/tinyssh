@@ -2,8 +2,8 @@
 //! (`ecdsa-sha2-nistp384`, RFC 5656), on RustCrypto's `p384`.
 //!
 //! Keys are raw P-384 values: a 48-byte private key, and public keys as
-//! 97-byte uncompressed points. Storing and parsing them is up to the program
-//! embedding tinyssh.
+//! 97-byte uncompressed points. Key file formats and storage are up to the
+//! program embedding tinyssh.
 
 use crate::kex::HOST_KEY_ALG;
 use crate::sha384::sha384;
@@ -54,9 +54,10 @@ impl PublicKey {
         &self.0
     }
 
-    /// SSH wire encoding: `string "ecdsa-sha2-nistp384" || string "nistp384"
-    /// || string Q`.
-    pub(crate) fn blob(&self) -> [u8; BLOB_LEN] {
+    /// The SSH wire encoding: `string "ecdsa-sha2-nistp384" || string
+    /// "nistp384" || string Q`. OpenSSH hashes these bytes for fingerprints
+    /// and base64-encodes them in `.pub` and `authorized_keys` files.
+    pub fn blob(&self) -> [u8; BLOB_LEN] {
         let mut out = [0; BLOB_LEN];
         let mut w = Buf::new(&mut out);
         // Cannot fail: the buffer is exactly the encoded size.
@@ -67,8 +68,10 @@ impl PublicKey {
         out
     }
 
-    /// Parses the SSH wire encoding of an `ecdsa-sha2-nistp384` key.
-    pub(crate) fn from_blob(blob: &[u8]) -> Option<Self> {
+    /// Parses a binary SSH public key [blob](Self::blob), not base64 text.
+    /// Returns `None` for other algorithms, invalid points or malformed
+    /// encodings, including trailing bytes.
+    pub fn from_blob(blob: &[u8]) -> Option<Self> {
         let mut m = Msg::new(blob);
         (m.string().ok()? == HOST_KEY_ALG).then_some(())?;
         (m.string().ok()? == CURVE).then_some(())?;
