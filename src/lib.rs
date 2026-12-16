@@ -144,7 +144,7 @@ pub use conn::{Arena, Connection, Event, Memory, Pty, SpawnRequest, WinSize};
 pub use keys::{AuthorizedKeys, Authorizer, HostKey, PublicKey};
 #[cfg(target_os = "linux")]
 pub use launch::{Launch, Launcher};
-pub use server::{serve, serve_connection};
+pub use server::{configure_stream, serve, serve_connection};
 
 /// Identification string sent to clients (RFC 4253 §4.2), without CR LF.
 pub const VERSION: &str = "SSH-2.0-tinyssh_1.0";
@@ -177,8 +177,8 @@ pub struct Config {
     pub max_auth_attempts: u32,
     /// Time a client has to authenticate.
     pub login_timeout: Duration,
-    /// Maximum number of simultaneous connections accepted by [`serve`];
-    /// further connections are closed immediately.
+    /// Maximum number of simultaneous connections shared by [`serve`] and
+    /// callers of [`Config::admit`]. Defaults to 16.
     pub max_connections: usize,
     active: AtomicUsize,
 }
@@ -201,16 +201,26 @@ impl Config {
         }
     }
 
-    /// Reserves a connection slot; `None` when `max_connections` are active.
-    fn admit(&self) -> Option<Admission<'_>> {
-        let slot = Admission(&self.active);
-        let previous = self.active.fetch_add(1, Ordering::AcqRel);
-        (previous < self.max_connections).then_some(slot)
+    /// Reserves a connection slot, or returns `None` if all
+    /// [`max_connections`](Self::max_connections) slots are in use.
+    ///
+    /// [`serve`] does this before spawning each task. When driving
+    /// [`Connection`] or [`serve_connection`] yourself, keep the returned
+    /// [`Admission`] alive for the lifetime of the connection.
+    pub fn admit(&self) -> Option<Admission<'_>> {
+        #[allow(deprecated)] // The new name, `try_update`, needs Rust 1.95.
+        self.active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                active.checked_add(1).filter(|&n| n <= self.max_connections)
+            })
+            .ok()?;
+        Some(Admission(&self.active))
     }
 }
 
-/// A reserved connection slot, released when dropped.
-struct Admission<'a>(&'a AtomicUsize);
+/// A connection slot reserved by [`Config::admit`], released when dropped.
+#[must_use = "dropping the guard releases the connection slot"]
+pub struct Admission<'a>(&'a AtomicUsize);
 
 impl Drop for Admission<'_> {
     fn drop(&mut self) {

@@ -1102,6 +1102,7 @@ dependencies = [
  "libcrux-sha3",
  "p384",
  "sha2",
+ "socket2",
  "tokio",
 ]
 

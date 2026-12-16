@@ -31,16 +31,12 @@ pub fn keygen_raw(path: &Path, kind: &str, bits: &str) {
 /// private key file for `ssh -i`) and returns its public key.
 pub fn keygen(path: &Path) -> PublicKey {
     keygen_raw(path, "ecdsa", "384");
-    // "ecdsa-sha2-nistp384 <base64 blob> <comment>", where the blob is
-    // string("ecdsa-sha2-nistp384") || string("nistp384") || string(97-byte point).
+    // "ecdsa-sha2-nistp384 <base64 blob> <comment>"
     let line = std::fs::read_to_string(path.with_extension("pub")).unwrap();
     let blob = base64_decode(line.split_whitespace().nth(1).expect("key blob"));
-    let (prefix, key) = blob.split_at(blob.len() - 97);
-    assert_eq!(
-        prefix,
-        b"\0\0\0\x13ecdsa-sha2-nistp384\0\0\0\x08nistp384\0\0\0\x61"
-    );
-    PublicKey::from_bytes(key.try_into().unwrap()).expect("a P-384 point")
+    let key = PublicKey::from_blob(&blob).expect("a P-384 public key");
+    assert_eq!(key.blob().as_slice(), blob);
+    key
 }
 
 fn base64_decode(text: &str) -> Vec<u8> {
